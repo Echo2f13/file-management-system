@@ -1,10 +1,8 @@
 @echo off
-rem Starts the File Manager. Run setup.bat once before the first start.
-cd /d "%~dp0"
-
-if not exist .venv\Scripts\pythonw.exe (
-    echo The app is not set up yet. Running setup first...
-    call setup.bat || exit /b 1
+rem run.bat - starts File Manager Pro. Build it first with setup.bat.
+if exist "%~dp0build\dist\filemanager.exe" (
+    start "" "%~dp0build\dist\filemanager.exe" %*
+) else (
+    echo The app is not built yet. Run setup.bat first.
+    pause
 )
-
-start "" .venv\Scripts\pythonw.exe main.py %*

@@ -30,7 +30,7 @@
 <a href="#d2">2. Use case diagram</a>
 <a href="#d3">3. Data flow diagram, level 0 (context)</a>
 <a href="#d4">4. Data flow diagram, level 1</a>
-<a href="#d5">5. Class diagram</a>
+<a href="#d5">5. Structure (class) diagram</a>
 <a href="#d6">6. Flowchart: overall program flow</a>
 <a href="#d7">7. Flowchart: paste (copy / move)</a>
 <a href="#d8">8. Flowchart: search</a>
@@ -42,28 +42,31 @@
 <div class="mermaid">
 flowchart TB
     User([User])
-    subgraph UI[&quot;Presentation layer (PySide6)&quot;]
-        MW[MainWindow&lt;br/&gt;toolbar, menus, folder tree, file list]
-        DLG[Dialogs&lt;br/&gt;Editor, Properties, Search,&lt;br/&gt;Tree View, Recycle Bin]
-        TASK[Task&lt;br/&gt;background thread]
+    subgraph UI[&quot;Presentation layer (GTK 4)&quot;]
+        MW[window.c&lt;br/&gt;main window, toolbar, menus,&lt;br/&gt;folder tree, file list]
+        DLG[dialogs.c&lt;br/&gt;Editor, Properties, Search,&lt;br/&gt;Tree View, Recycle Bin]
+        TASK[GTask&lt;br/&gt;background thread]
+        LOOK[item.c / theme.c&lt;br/&gt;list cells, emoji icons, CSS]
     end
-    subgraph CORE[&quot;Logic layer (pure Python)&quot;]
-        OPS[FileOperations&lt;br/&gt;create, rename, copy, move,&lt;br/&gt;delete, edit, undo]
-        NAV[NavigationHistory&lt;br/&gt;back / forward / recent]
-        IDX[FileIndex&lt;br/&gt;scan, search, sizes]
-        BIN[RecycleBin&lt;br/&gt;delete, restore, purge]
-        DS[Data structures&lt;br/&gt;Stack, BoundedStack, Trie,&lt;br/&gt;DirNode tree, LRUCache, heap, dict]
+    subgraph CORE[&quot;Logic layer (plain C + GLib, no GTK)&quot;]
+        OPS[fsops.c&lt;br/&gt;create, rename, copy, move,&lt;br/&gt;delete, edit, undo]
+        NAV[history.c&lt;br/&gt;back / forward / recent]
+        IDX[scan.c&lt;br/&gt;scan, search, sizes]
+        BIN[recyclebin.c&lt;br/&gt;delete, restore, purge]
+        DS[ds.c&lt;br/&gt;FmStack, FmRing, FmTrie,&lt;br/&gt;FmDirNode, FmLru, FmHeap]
+        UT[util.c&lt;br/&gt;name checks, formatting]
     end
     subgraph STORE[&quot;Storage layer&quot;]
         FS[(Windows file system&lt;br/&gt;real files and folders)]
-        BINDIR[(Bin folder + index.json&lt;br/&gt;%LOCALAPPDATA%\FileManager)]
-        SET[(QSettings&lt;br/&gt;window size, last folder)]
+        BINDIR[(Bin folder + index.ini&lt;br/&gt;%LOCALAPPDATA%\FileManagerC)]
+        SET[(settings.ini&lt;br/&gt;window size, last folder)]
     end
 
     User --&gt; MW
     MW --&gt; DLG
     MW --&gt; TASK
     DLG --&gt; TASK
+    MW --&gt; LOOK
     MW --&gt; OPS
     MW --&gt; NAV
     DLG --&gt; IDX
@@ -72,6 +75,7 @@ flowchart TB
     TASK --&gt; IDX
     OPS --&gt; BIN
     OPS --&gt; DS
+    OPS --&gt; UT
     NAV --&gt; DS
     IDX --&gt; DS
     OPS --&gt; FS
@@ -85,10 +89,10 @@ flowchart TB
 flowchart LR
     User([&quot;👤 User&quot;])
 
-    subgraph System[&quot;File Manager&quot;]
+    subgraph System[&quot;File Manager Pro&quot;]
         direction TB
         UC1([Browse folders])
-        UC2([Navigate: back / forward / up / address bar])
+        UC2([Navigate: back / forward / up / path box])
         UC3([Create file])
         UC4([Create folder])
         UC5([Open / edit text file])
@@ -100,11 +104,11 @@ flowchart LR
         UC11([Undo last action])
         UC12([Search by name, type, size, date])
         UC13([View folder tree and sizes])
-        UC14([View properties / set read-only])
+        UC14([View properties / set read-only, hidden])
         UC15([Restore from Recycle Bin])
         UC16([Empty Recycle Bin])
         UC17([Filter current folder])
-        UCV([Validate name])
+        UCV([Check name])
         UCC([Confirm action])
     end
 
@@ -126,15 +130,15 @@ flowchart LR
     P0((0&lt;br/&gt;File Manager&lt;br/&gt;System))
     D1[(D1 File system)]
     D2[(D2 Recycle Bin store)]
-    D3[(D3 App settings)]
+    D3[(D3 settings.ini)]
 
     U -- &quot;commands, names, search filters, text edits&quot; --&gt; P0
     P0 -- &quot;folder listings, search results, sizes, messages&quot; --&gt; U
     P0 -- &quot;create / rename / copy / move / write&quot; --&gt; D1
     D1 -- &quot;files, folders, sizes, dates&quot; --&gt; P0
-    P0 -- &quot;deleted items + metadata&quot; --&gt; D2
+    P0 -- &quot;deleted items + details&quot; --&gt; D2
     D2 -- &quot;restored items, bin listing&quot; --&gt; P0
-    P0 -- &quot;window size, last folder&quot; --&gt; D3
+    P0 -- &quot;window size, last folder, hidden files on/off&quot; --&gt; D3
     D3 -- &quot;saved preferences&quot; --&gt; P0
 </div>
 </section>
@@ -144,9 +148,9 @@ flowchart LR
     U[/User/]
     D1[(D1 File system)]
     D2[(D2 Recycle Bin store)]
-    D4[(D4 Undo stack)]
+    D4[(D4 Undo ring buffer)]
     D5[(D5 Navigation history)]
-    D6[(D6 File index:&lt;br/&gt;tree, trie, ext map)]
+    D6[(D6 Scan:&lt;br/&gt;tree, trie, name table)]
 
     P1((1.0&lt;br/&gt;Navigate &amp;&lt;br/&gt;list folder))
     P2((2.0&lt;br/&gt;Create /&lt;br/&gt;rename / edit))
@@ -169,7 +173,7 @@ flowchart LR
     P3 -- action --&gt; D4
 
     U -- selection --&gt; P4
-    P4 -- move item + metadata --&gt; D2
+    P4 -- move item + details --&gt; D2
     D2 -- restored item --&gt; P4
     P4 -- put back --&gt; D1
     P4 -- action --&gt; D4
@@ -185,193 +189,191 @@ flowchart LR
     P6 -- results, sizes, largest files --&gt; U
 </div>
 </section>
-<section id="d5"><h2>5. Class diagram</h2>
+<section id="d5"><h2>5. Structure (class) diagram</h2>
 <div class="mermaid">
 classDiagram
     direction LR
 
-    class FileOperations {
-        -bin: RecycleBin
-        -_undo: BoundedStack
-        +list_dir(folder, show_hidden) list~FileInfo~
-        +get_info(path) FileInfo
-        +read_text(path) str
-        +write_text(path, text)
-        +create_file(folder, name, content) str
-        +create_folder(folder, name) str
-        +rename(path, new_name) str
-        +copy(paths, dest) tuple
-        +move(paths, dest) tuple
-        +delete(paths) tuple
-        +delete_permanently(paths) list
-        +set_readonly(path, readonly)
-        +undo() str
-        +can_undo() bool
+    class FmOps {
+        +FmRecycleBin* bin
+        +FmRing* undo
+        +fm_create_file(folder, name, content) char*
+        +fm_create_folder(folder, name) char*
+        +fm_rename(path, new_name) char*
+        +fm_copy(sources, dest, errors) GPtrArray*
+        +fm_move(sources, dest, errors) GPtrArray*
+        +fm_delete(paths, errors) int
+        +fm_delete_permanently(paths, errors)
+        +fm_read_text(path) char*
+        +fm_write_text(path, text) gboolean
+        +fm_set_attributes(path, readonly, hidden)
+        +fm_undo() char*
+        +fm_can_undo() gboolean
     }
-    class FileInfo {
-        +name: str
-        +path: str
-        +is_dir: bool
-        +size: int
-        +modified: float
-        +created: float
-        +readonly: bool
-        +hidden: bool
+    class FmFileInfo {
+        +char* name
+        +char* path
+        +char* type_name
+        +gboolean is_dir
+        +gboolean hidden
+        +gboolean readonly
+        +gint64 size
+        +gint64 modified
+        +gint64 created
     }
-    class Action {
-        +description: str
-        +undo: callable
+    class FmAction {
+        +UndoKind kind
+        +char* description
+        +GPtrArray* a
+        +GPtrArray* b
     }
-    class RecycleBin {
-        +location: str
-        -_entries: dict
-        +delete(path) BinEntry
-        +restore(entry_id) str
-        +purge(entry_id)
-        +empty()
-        +entries() list~BinEntry~
+    class FmRecycleBin {
+        +char* location
+        +GHashTable* entries
+        +GMutex lock
+        +fm_bin_delete(path) char*
+        +fm_bin_restore(id) char*
+        +fm_bin_purge(id)
+        +fm_bin_empty()
+        +fm_bin_list() GPtrArray*
     }
-    class BinEntry {
-        +id: str
-        +name: str
-        +original_path: str
-        +deleted_at: float
-        +size: int
-        +is_dir: bool
+    class FmBinEntry {
+        +char* id
+        +char* name
+        +char* original_path
+        +gint64 deleted_at
+        +gint64 size
+        +gboolean is_dir
     }
-    class FileIndex {
-        +root_path: str
-        +tree: DirNode
-        +trie: Trie
-        +by_ext: dict
-        +records: dict
-        +build(max_entries, is_cancelled, progress)
-        +search(criteria) list~FileRecord~
-        +largest(k) list~FileRecord~
-        +extension_summary() list
+    class FmScan {
+        +FmDirNode* root
+        +GPtrArray* all
+        +FmTrie* name_trie
+        +GHashTable* by_name
+        +int n_files
+        +int n_dirs
+        +gboolean truncated
+        +fm_scan(root, show_hidden, limit, cancel) FmScan*
+        +fm_scan_search(criteria) GPtrArray*
+        +fm_scan_largest(n) GPtrArray*
+        +fm_scan_by_type() GPtrArray*
     }
-    class SearchCriteria {
-        +text: str
-        +mode: str
-        +extensions: tuple
-        +min_size: int
-        +max_size: int
-        +modified_after: float
-        +modified_before: float
+    class FmCriteria {
+        +char* name
+        +FmMatch match
+        +char** extensions
+        +FmKind kind
+        +gint64 min_size
+        +gint64 max_size
+        +gint64 modified_after
+        +gint64 modified_before
     }
-    class FileRecord {
-        +name: str
-        +path: str
-        +is_dir: bool
-        +size: int
-        +modified: float
+    class FmHistory {
+        +char* current
+        +FmStack back
+        +FmStack forward
+        +FmLru* recent
+        +fm_history_visit(path)
+        +fm_history_back() char*
+        +fm_history_forward() char*
     }
-    class NavigationHistory {
-        +current: str
-        -_back: Stack
-        -_forward: Stack
-        +recent: LRUCache
-        +visit(path)
-        +back() str
-        +forward() str
+    class FmStack {
+        +fm_stack_push(text)
+        +fm_stack_pop() char*
+        +fm_stack_peek() char*
     }
-    class Stack {
-        +push(item)
-        +pop()
-        +peek()
+    class FmRing {
+        +int capacity
+        +fm_ring_push(item)
+        +fm_ring_pop() gpointer
+        +fm_ring_peek() gpointer
     }
-    class BoundedStack {
-        +push(item)
-        +pop()
-        +peek()
+    class FmTrie {
+        +fm_trie_insert(word, value)
+        +fm_trie_starts_with(prefix) GPtrArray*
     }
-    class Trie {
-        +insert(name, path)
-        +starts_with(prefix) list
+    class FmDirNode {
+        +char* name
+        +char* path
+        +gint64 size
+        +FmDirNode* parent
+        +GPtrArray* children
     }
-    class DirNode {
-        +name: str
-        +size: int
-        +children: list
-        +compute_sizes() int
-        +count() tuple
+    class FmLru {
+        +fm_lru_touch(key)
+        +fm_lru_items() GPtrArray*
     }
-    class LRUCache {
-        +put(key)
-        +get(key)
-        +keys_recent_first() list
+    class FmHeap {
+        +fm_heap_offer(item)
+        +fm_heap_take_sorted() GPtrArray*
     }
-    class MainWindow {
-        +navigate(path)
-        +refresh()
-        +new_file()
-        +rename()
-        +copy()
-        +cut()
-        +paste()
-        +delete()
-        +undo()
+    class FmWindow {
+        +GtkWindow* window
+        +FmOps* ops
+        +FmHistory* history
+        +GListStore* store
+        +char** clipboard
+        +fm_window_navigate(path)
+        +fm_window_refresh()
+        +fm_window_show_path(path)
     }
-    class SearchDialog
-    class TreeViewDialog
-    class RecycleBinDialog
-    class PropertiesDialog
-    class EditorDialog
-    class Task {
-        +start()
-        +cancel()
-        +report(count, text)
+    class Dialogs {
+        +fm_editor_open(win, path)
+        +fm_properties_open(win, path)
+        +fm_search_open(win)
+        +fm_tree_view_open(win, root)
+        +fm_recycle_bin_open(win)
+    }
+    class GTask {
+        +run in thread
+        +cancel with GCancellable
     }
 
-    FileOperations o-- RecycleBin
-    FileOperations *-- BoundedStack
-    BoundedStack o-- Action
-    FileOperations ..&gt; FileInfo : creates
-    RecycleBin *-- BinEntry
-    FileIndex *-- DirNode
-    FileIndex *-- Trie
-    FileIndex *-- FileRecord
-    FileIndex ..&gt; SearchCriteria : uses
-    DirNode o-- DirNode : children
-    NavigationHistory *-- Stack
-    NavigationHistory *-- LRUCache
-    MainWindow --&gt; FileOperations
-    MainWindow --&gt; NavigationHistory
-    MainWindow ..&gt; SearchDialog
-    MainWindow ..&gt; TreeViewDialog
-    MainWindow ..&gt; RecycleBinDialog
-    MainWindow ..&gt; PropertiesDialog
-    MainWindow ..&gt; EditorDialog
-    MainWindow ..&gt; Task
-    SearchDialog --&gt; FileIndex
-    TreeViewDialog --&gt; FileIndex
+    FmOps o-- FmRecycleBin
+    FmOps *-- FmRing
+    FmRing o-- FmAction
+    FmOps ..&gt; FmFileInfo : creates
+    FmRecycleBin *-- FmBinEntry
+    FmScan *-- FmDirNode
+    FmScan *-- FmTrie
+    FmScan ..&gt; FmCriteria : uses
+    FmScan ..&gt; FmHeap : largest files
+    FmDirNode o-- FmDirNode : children
+    FmHistory *-- FmStack
+    FmHistory *-- FmLru
+    FmWindow --&gt; FmOps
+    FmWindow --&gt; FmHistory
+    FmWindow ..&gt; Dialogs
+    FmWindow ..&gt; GTask
+    Dialogs --&gt; FmScan
+    Dialogs ..&gt; GTask
 </div>
 </section>
 <section id="d6"><h2>6. Flowchart: overall program flow</h2>
 <div class="mermaid">
 flowchart TD
-    A([Start: run.bat / python main.py]) --&gt; B[Create QApplication, apply light theme]
-    B --&gt; C[Open Recycle Bin store&lt;br/&gt;load index.json]
+    A([Start: filemanager.exe]) --&gt; B[gtk_application_new, apply CSS theme]
+    B --&gt; C[Open Recycle Bin store&lt;br/&gt;load index.ini]
     C --&gt; D{Folder given on&lt;br/&gt;command line?}
     D -- Yes --&gt; E[Start folder = that folder]
-    D -- No --&gt; F{Last folder saved&lt;br/&gt;and still exists?}
+    D -- No --&gt; F{Last folder in settings.ini&lt;br/&gt;and still exists?}
     F -- Yes --&gt; G[Start folder = last folder]
     F -- No --&gt; H[Start folder = Home]
-    E &amp; G &amp; H --&gt; I[Show main window, list start folder]
-    I --&gt; J[/Wait for user action/]
+    E &amp; G &amp; H --&gt; I[Show main window, list start folder,&lt;br/&gt;watch it with GFileMonitor]
+    I --&gt; J[/GTK main loop waits for user action/]
     J --&gt; K{Action}
     K -- Navigate --&gt; L[Push current folder on Back stack&lt;br/&gt;list new folder]
     K -- New / Rename --&gt; M{Name valid and&lt;br/&gt;not taken?}
-    M -- No --&gt; M1[Show error] --&gt; J
-    M -- Yes --&gt; M2[Change disk, push Action on undo stack]
+    M -- No --&gt; M1[Show error in the name box] --&gt; J
+    M -- Yes --&gt; M2[Change disk, push FmAction on undo ring]
     K -- Copy / Cut --&gt; N[Remember selected paths]
-    K -- Paste --&gt; O[Copy or move in background thread]
+    K -- Paste --&gt; O[Copy or move in a GTask thread]
     K -- Delete --&gt; P{User confirms?}
     P -- No --&gt; J
-    P -- Yes --&gt; P1[Move items into Recycle Bin&lt;br/&gt;push Action on undo stack]
-    K -- Undo --&gt; Q[Pop last Action, run its undo]
-    K -- Search / Tree View --&gt; R[Scan folder in background,&lt;br/&gt;build index, show results]
-    K -- Exit --&gt; S[Save window size and last folder]
+    P -- Yes --&gt; P1[Move items into Recycle Bin&lt;br/&gt;push FmAction on undo ring]
+    K -- Undo --&gt; Q[Pop last FmAction, reverse it]
+    K -- Search / Tree View --&gt; R[Scan folder in a GTask thread,&lt;br/&gt;build tree + indexes, show results]
+    K -- Close --&gt; S[Save window size and last folder&lt;br/&gt;to settings.ini]
     L &amp; M2 &amp; N &amp; O &amp; P1 &amp; Q &amp; R --&gt; T[Refresh list and status bar]
     T --&gt; J
     S --&gt; Z([End])
@@ -380,7 +382,7 @@ flowchart TD
 <section id="d7"><h2>7. Flowchart: paste (copy / move)</h2>
 <div class="mermaid">
 flowchart TD
-    A([Paste pressed]) --&gt; B{Clipboard has&lt;br/&gt;existing paths?}
+    A([Paste pressed]) --&gt; B{Clipboard has&lt;br/&gt;paths that still exist?}
     B -- No --&gt; B1[Clear clipboard] --&gt; Z([Done])
     B -- Yes --&gt; C{Cut or Copy?}
     C -- Cut --&gt; D[Clear clipboard]
@@ -390,17 +392,17 @@ flowchart TD
     F -- Yes --&gt; F1[Add error message] --&gt; K
     F -- No --&gt; G{Same folder and Cut?}
     G -- Yes --&gt; K
-    G -- No --&gt; H[&quot;Pick a free target name&lt;br/&gt;(report.txt → report (2).txt if taken)&quot;]
+    G -- No --&gt; H[&quot;fm_unique_path: pick a free name&lt;br/&gt;(report.txt → report (2).txt if taken)&quot;]
     H --&gt; I{Copy or Move}
-    I -- Copy --&gt; I1[copy file / copytree]
-    I -- Move --&gt; I2[shutil.move]
+    I -- Copy --&gt; I1[fm_copy_tree&lt;br/&gt;iterative, removes partial copy on error]
+    I -- Move --&gt; I2[g_rename, or copy + delete&lt;br/&gt;when it is another drive]
     I1 &amp; I2 --&gt; J{Succeeded?}
     J -- No --&gt; F1
     J -- Yes --&gt; J1[Remember new path]
     J1 --&gt; K{More sources?}
     K -- Yes --&gt; E
     K -- No --&gt; L{Anything changed?}
-    L -- Yes --&gt; L1[Push one Action on undo stack]
+    L -- Yes --&gt; L1[Push one FmAction on undo ring]
     L -- No --&gt; M
     L1 --&gt; M[Refresh list, select new items]
     M --&gt; N{Errors?}
@@ -414,20 +416,20 @@ flowchart TD
 flowchart TD
     A([Search pressed]) --&gt; B{Look-in folder exists?}
     B -- No --&gt; B1[Show warning] --&gt; Z([Done])
-    B -- Yes --&gt; C[Read filters into SearchCriteria]
-    C --&gt; D{Index for this folder&lt;br/&gt;already built and fresh?}
+    B -- Yes --&gt; C[Read filters into FmCriteria]
+    C --&gt; D{Scan for this folder&lt;br/&gt;already in memory?}
     D -- Yes --&gt; H
-    D -- No --&gt; E[Background thread: iterative DFS with a stack]
-    E --&gt; F[For each entry: add DirNode to tree,&lt;br/&gt;name to Trie, file to extension map]
-    F --&gt; G{Stopped or&lt;br/&gt;500,000 items?}
+    D -- No --&gt; E[GTask thread: iterative DFS with a stack]
+    E --&gt; F[For each entry: new FmDirNode&lt;br/&gt;under its parent, add to list]
+    F --&gt; G{Stopped or&lt;br/&gt;1,000,000 items?}
     G -- No --&gt; E
-    G -- Yes --&gt; G1[Post-order pass: folder sizes]
+    G -- Yes --&gt; G1[Walk the list backwards:&lt;br/&gt;folder sizes bottom-up]
     G1 --&gt; H{Choose candidate set}
-    H -- &quot;Starts with / exact name&quot; --&gt; H1[Trie prefix lookup]
-    H -- Extensions given --&gt; H2[Extension hash map lookup]
-    H -- Otherwise --&gt; H3[All records]
-    H1 &amp; H2 &amp; H3 --&gt; I[Filter by name, type, size, date]
-    I --&gt; J[Sort by name, show in table with count and time]
+    H -- &quot;Starts with&quot; --&gt; H1[Trie prefix lookup]
+    H -- &quot;Exact name&quot; --&gt; H2[Hash table lookup]
+    H -- &quot;Contains / no name&quot; --&gt; H3[All items]
+    H1 &amp; H2 &amp; H3 --&gt; I[Filter by type, extension, size, date]
+    I --&gt; J[Show in table with count]
     J --&gt; Z
 </div>
 </section>
@@ -435,33 +437,33 @@ flowchart TD
 <div class="mermaid">
 sequenceDiagram
     actor User
-    participant MW as MainWindow
-    participant T as Task (thread)
-    participant OPS as FileOperations
-    participant BIN as RecycleBin
+    participant MW as window.c
+    participant T as GTask (thread)
+    participant OPS as fsops.c
+    participant BIN as recyclebin.c
     participant FS as File system
 
     User-&gt;&gt;MW: Select items, press Delete
     MW-&gt;&gt;User: &quot;Move to the Recycle Bin?&quot;
     User-&gt;&gt;MW: Yes
-    MW-&gt;&gt;T: start(ops.delete(paths))
-    T-&gt;&gt;OPS: delete(paths)
+    MW-&gt;&gt;T: g_task_run_in_thread(OP_DELETE)
+    T-&gt;&gt;OPS: fm_delete(paths)
     loop each path
-        OPS-&gt;&gt;BIN: delete(path)
-        BIN-&gt;&gt;FS: move item into bin/&lt;id&gt;/
-        BIN-&gt;&gt;BIN: add BinEntry, save index.json
-        BIN--&gt;&gt;OPS: BinEntry
+        OPS-&gt;&gt;BIN: fm_bin_delete(path)
+        BIN-&gt;&gt;FS: move item into bin/&lt;id&gt;
+        BIN-&gt;&gt;BIN: add FmBinEntry, save index.ini
+        BIN--&gt;&gt;OPS: id
     end
-    OPS-&gt;&gt;OPS: push Action(&quot;Delete n items&quot;) on undo stack
-    OPS--&gt;&gt;T: (entries, errors)
-    T--&gt;&gt;MW: finished
+    OPS-&gt;&gt;OPS: push FmAction(DELETE, ids) on undo ring
+    OPS--&gt;&gt;T: count, errors
+    T--&gt;&gt;MW: finished (main thread)
     MW-&gt;&gt;MW: refresh list, update status bar
 
     User-&gt;&gt;MW: Ctrl+Z
-    MW-&gt;&gt;T: start(ops.undo())
-    T-&gt;&gt;OPS: undo()
-    OPS-&gt;&gt;OPS: pop Action
-    OPS-&gt;&gt;BIN: restore(id) for each entry
+    MW-&gt;&gt;T: g_task_run_in_thread(OP_UNDO)
+    T-&gt;&gt;OPS: fm_undo()
+    OPS-&gt;&gt;OPS: pop FmAction
+    OPS-&gt;&gt;BIN: fm_bin_restore(id) for each id
     BIN-&gt;&gt;FS: move item back to original folder
     BIN--&gt;&gt;OPS: restored path
     OPS--&gt;&gt;T: &quot;Delete n items&quot;
@@ -473,30 +475,30 @@ sequenceDiagram
 <div class="mermaid">
 sequenceDiagram
     actor User
-    participant SD as SearchDialog
-    participant T as Task (thread)
-    participant IDX as FileIndex
+    participant SD as Search window
+    participant T as GTask (thread)
+    participant SC as scan.c
     participant FS as File system
-    participant MW as MainWindow
+    participant MW as Main window
 
     User-&gt;&gt;SD: Enter filters, press Search
-    alt index missing or folder changed
-        SD-&gt;&gt;T: start(FileIndex(root).build())
+    alt no scan yet or folder changed
+        SD-&gt;&gt;T: run fm_scan(root)
         loop iterative DFS
-            T-&gt;&gt;FS: scandir(folder)
+            T-&gt;&gt;FS: g_file_enumerate_children(folder)
             FS--&gt;&gt;T: entries
-            T-&gt;&gt;IDX: add to tree, trie, extension map
+            T-&gt;&gt;SC: add FmDirNode to tree
             T--&gt;&gt;SD: progress(count)
         end
-        IDX-&gt;&gt;IDX: compute_sizes() (post-order)
-        T--&gt;&gt;SD: finished(index)
+        SC-&gt;&gt;SC: sizes bottom-up
+        T--&gt;&gt;SD: finished(FmScan)
     end
-    SD-&gt;&gt;IDX: search(criteria)
-    IDX--&gt;&gt;SD: matching records
-    SD-&gt;&gt;User: results table, count, time taken
+    SD-&gt;&gt;SC: fm_scan_search(criteria)
+    SC--&gt;&gt;SD: matching FmDirNodes
+    SD-&gt;&gt;User: results table and count
     User-&gt;&gt;SD: double-click a result
-    SD-&gt;&gt;MW: open_location(path)
-    MW-&gt;&gt;MW: navigate to parent folder, select item
+    SD-&gt;&gt;MW: fm_window_show_path(path)
+    MW-&gt;&gt;MW: open the parent folder, select the item
 </div>
 </section>
 <section id="d11"><h2>11. State diagram: life of a file</h2>
@@ -517,36 +519,32 @@ stateDiagram-v2
 <section id="d12"><h2>12. Data structures map</h2>
 <div class="mermaid">
 flowchart LR
-    subgraph Navigation
-        S1[Stack: Back] --- S2[Stack: Forward]
-        L1[LRUCache: recent folders]
+    subgraph Navigation[&quot;history.c&quot;]
+        S1[FmStack: Back] --- S2[FmStack: Forward]
+        L1[FmLru: recent folders]
     end
-    subgraph Undo
-        B1[BoundedStack of Actions&lt;br/&gt;max 50, oldest dropped]
+    subgraph Undo[&quot;fsops.c&quot;]
+        B1[FmRing of FmActions&lt;br/&gt;max 50, oldest dropped]
     end
-    subgraph Index[&quot;FileIndex (search &amp; tree view)&quot;]
-        T1[DirNode n-ary tree&lt;br/&gt;post-order sizes]
-        T2[Trie of names&lt;br/&gt;prefix search]
-        H1[dict: extension → files]
-        H2[dict: path → record]
-        HP[heap: top-k largest files]
+    subgraph Index[&quot;scan.c (search &amp; tree view)&quot;]
+        T1[FmDirNode n-ary tree&lt;br/&gt;bottom-up sizes]
+        T2[FmTrie of names&lt;br/&gt;prefix search]
+        H1[GHashTable: name → items]
+        HP[FmHeap: largest files]
     end
-    subgraph Bin[&quot;Recycle Bin&quot;]
-        H3[dict: id → BinEntry]
-    end
-    subgraph GUI
-        H4[dict: extension → icon cache]
+    subgraph Bin[&quot;recyclebin.c&quot;]
+        H3[GHashTable: id → FmBinEntry]
     end
 </div>
 <table><tr><th>Data structure</th><th>Where</th><th>Why it fits</th><th>Cost</th></tr>
-<tr><td>Stack (two of them)</td><td>NavigationHistory back / forward</td><td>Last folder visited is the first one you go back to</td><td>push/pop O(1)</td></tr>
-<tr><td>Bounded stack (deque with max length)</td><td>Undo history in FileOperations</td><td>Undo reverses the latest action first; memory stays capped at 50 actions</td><td>push/pop O(1), oldest dropped O(1)</td></tr>
-<tr><td>N-ary tree (DirNode)</td><td>FileIndex.tree, Tree View</td><td>A folder hierarchy *is* a tree; folder sizes come from one post-order pass</td><td>build O(n), sizes O(n)</td></tr>
-<tr><td>Trie</td><td>FileIndex.trie</td><td>&quot;Name starts with&quot; search walks only the prefix, not every file</td><td>insert O(L), lookup O(P + k)</td></tr>
-<tr><td>Hash map (dict)</td><td>extension → files, path → record, bin id → entry, icon cache</td><td>Constant-time lookups by key</td><td>O(1) average</td></tr>
-<tr><td>Heap (heapq.nlargest)</td><td>Largest files report</td><td>Top-k without sorting everything</td><td>O(n log k)</td></tr>
-<tr><td>LRU cache (OrderedDict)</td><td>Recent folders in Quick access</td><td>Keeps the 10 most recent, evicts the oldest automatically</td><td>O(1)</td></tr>
-<tr><td>Iterative DFS with an explicit stack</td><td>Folder scanning</td><td>Very deep folders cannot overflow Python&#x27;s recursion limit</td><td>O(n)</td></tr>
+<tr><td>Stack (two of them)</td><td>FmHistory back / forward</td><td>Last folder visited is the first one you go back to</td><td>push/pop O(1)</td></tr>
+<tr><td>Ring buffer (bounded stack)</td><td>Undo history in FmOps</td><td>Undo reverses the latest action first; memory stays capped at 50 actions</td><td>push/pop O(1), oldest dropped O(1)</td></tr>
+<tr><td>N-ary tree (FmDirNode)</td><td>FmScan.root, Tree View</td><td>A folder hierarchy *is* a tree; folder sizes come from one bottom-up pass</td><td>build O(n), sizes O(n)</td></tr>
+<tr><td>Trie (FmTrie)</td><td>&quot;Name starts with&quot; search</td><td>Walks only the typed prefix, not every file name</td><td>insert O(L), lookup O(P + k)</td></tr>
+<tr><td>Hash table (GHashTable)</td><td>exact name → items, bin id → entry</td><td>Constant-time lookups by key</td><td>O(1) average</td></tr>
+<tr><td>Min-heap (FmHeap)</td><td>Largest files report</td><td>Top-k without sorting everything</td><td>O(n log k)</td></tr>
+<tr><td>LRU cache (FmLru, queue + hash table)</td><td>Recent folders in Quick access</td><td>Keeps the 10 most recent, drops the oldest automatically</td><td>O(1) lookup, O(k) reorder</td></tr>
+<tr><td>Iterative DFS with an explicit stack</td><td>Folder scanning, copy, delete</td><td>Very deep folders cannot overflow the C call stack</td><td>O(n)</td></tr>
 </table></section>
 <script type="module">
   import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";

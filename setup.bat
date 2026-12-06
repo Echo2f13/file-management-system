@@ -1,31 +1,31 @@
 @echo off
-rem One-time setup: creates a virtual environment and installs the requirements.
-cd /d "%~dp0"
+rem setup.bat - installs the C compiler and GTK 4 (through MSYS2) and builds the app.
+rem Run it once. Needs MSYS2 installed in C:\msys64 (see README.md) and internet.
 
-where python >nul 2>nul
-if errorlevel 1 (
-    echo Python was not found. Install Python 3.10 or newer from https://www.python.org/downloads/
-    echo and tick "Add python.exe to PATH" during installation, then run this file again.
+set MSYS_ROOT=C:\msys64
+if not exist "%MSYS_ROOT%\usr\bin\bash.exe" (
+    echo MSYS2 was not found in %MSYS_ROOT%.
+    echo Install it from https://www.msys2.org first, then run this again.
     pause
     exit /b 1
 )
 
-if not exist .venv (
-    echo Creating virtual environment...
-    python -m venv .venv || goto :error
-)
+set MSYSTEM=UCRT64
+echo Installing gcc, make and GTK 4 (only the first time takes a while)...
+"%MSYS_ROOT%\usr\bin\bash.exe" -lc "pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf make"
+if errorlevel 1 goto failed
 
-echo Installing requirements...
-.venv\Scripts\python -m pip install --upgrade pip >nul
-.venv\Scripts\python -m pip install -r requirements.txt || goto :error
+echo Building...
+"%MSYS_ROOT%\usr\bin\bash.exe" -lc "cd \"$(cygpath '%~dp0.')\" && make && make dist"
+if errorlevel 1 goto failed
 
 echo.
-echo Setup complete. Double-click run.bat to start the File Manager.
+echo Done. Start the app with run.bat, or copy the build\dist folder anywhere and run filemanager.exe.
 pause
 exit /b 0
 
-:error
+:failed
 echo.
-echo Setup failed. See the messages above.
+echo Something went wrong, see the messages above.
 pause
 exit /b 1

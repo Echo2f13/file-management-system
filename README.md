@@ -1,6 +1,6 @@
 # File System Directories and File Management
 
-A desktop file manager for Windows, written in Python with a PySide6 (Qt) interface.
+A desktop file manager for Windows, written in **C** with a **GTK 4** interface.
 It works on the real files and folders on your computer. You can browse, create, open, edit, rename, copy, move, delete,
 restore, search and analyse them. Every risky action can be undone.
 
@@ -14,14 +14,14 @@ restore, search and analyse them. Every risky action can be undone.
 |---|---|
 | **Files** | Create a file, open and edit text files in the built-in editor, open any file in its Windows app, rename, copy, move, delete |
 | **Folders** | Create folders and folders inside folders, rename, copy, move and delete whole folders |
-| **Navigation** | Folder tree of all drives, Quick access (Home, Desktop, Documents, Downloads, drives, recent folders), Back / Forward / Up, type any path in the address bar |
+| **Navigation** | Folder tree of all drives, Quick access (Home, Desktop, Documents, Downloads, drives, recent folders), Back / Forward / Up, type any path in the path box |
 | **Listing** | Name, size, type, date modified and date created for every item, sort by any column, folders kept on top, instant filter box |
 | **Search** | Search a folder and all its sub-folders by name (contains / starts with / exact), extension, files or folders only, size range and date range |
-| **Tree view** | The full folder tree with the size of every folder and its % of the parent, the 100 largest files, and space used per file type |
+| **Tree view** | The full folder tree with the size of every folder and its % of the parent, the largest files, and space used per file type |
 | **File size** | Size of any file, and the total size and file/folder count of any folder (Properties) |
 | **Recycle Bin** | Deleted items go to the app's own Recycle Bin. Restore them to where they were, delete them permanently, or empty the bin |
 | **Undo** | Ctrl+Z undoes the last create, rename, copy, move or delete. Up to 50 steps |
-| **Safety** | Name checks (Windows' forbidden characters and reserved names), no overwriting (`report.txt` becomes `report (2).txt`), confirmation before deleting, read-only attribute, clear error messages |
+| **Safety** | Name checks (Windows' forbidden characters and reserved names), no overwriting (`report.txt` becomes `report (2).txt`), confirmation before deleting, read-only and hidden attributes, clear error messages |
 | **Comfort** | Right-click menus, keyboard shortcuts (F1 lists them), auto-refresh when files change outside the app, long operations run in the background so the window never freezes, remembers window size and last folder |
 
 | Search | Tree view |
@@ -34,34 +34,43 @@ restore, search and analyse them. Every risky action can be undone.
 
 ## Setup
 
-### Requirements
-- Windows 10 or 11
-- Python **3.10 or newer** ([python.org/downloads](https://www.python.org/downloads/)). During installation, tick **"Add python.exe to PATH"**.
+The app is built with **MSYS2**, the usual way to get the GCC compiler and GTK 4 on Windows.
 
-### Easy way (double-click)
-1. Double-click **`setup.bat`**. It creates a private Python environment in `.venv` and installs PySide6. This needs internet and is only done once.
-2. Double-click **`run.bat`** to start the app.
+### 1. Install MSYS2 (once)
+Download the installer from **[msys2.org](https://www.msys2.org)** and install it to the default folder, `C:\msys64`.
+The next step installs everything else.
 
-### Manual way (Command Prompt / PowerShell)
-```bat
-cd file-management-system
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-python main.py
+### 2a. Easy way (double-click)
+1. Double-click **`setup.bat`**. It installs GCC, make and GTK 4 inside MSYS2 (needs internet, a few minutes the first time),
+   then builds the app.
+2. Double-click **`run.bat`** to start it.
+
+### 2b. Manual way
+Open **"MSYS2 UCRT64"** from the Start menu and run:
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf make
+cd /c/path/to/file-management-system
+make            # builds build/filemanager.exe
+make run        # starts it
 ```
 
 To open a specific folder straight away:
-```bat
-python main.py "D:\Projects"
+```bash
+./build/filemanager.exe "D:\Projects"
 ```
 
-### Run the tests
-```bat
-.venv\Scripts\activate
-python -m pytest
+### Make a copy that runs on any Windows PC
+```bash
+make dist
 ```
-30 automated tests cover the data structures, every file operation, undo, the Recycle Bin, search, and the main window.
+This puts `filemanager.exe` together with every DLL, icon and font setting it needs in **`build\dist`** (about 60 MB).
+Copy that folder to any Windows 10/11 PC and double-click `filemanager.exe`; MSYS2 is not needed there.
+
+### Run the tests
+```bash
+make test       # 28 tests: data structures, every file operation, undo, Recycle Bin, search
+make test-gui   # opens the real window and drives every button, dialog and shortcut
+```
 The tests only use temporary folders and never touch your own files.
 
 ---
@@ -70,19 +79,20 @@ The tests only use temporary folders and never touch your own files.
 
 | To... | Do this |
 |---|---|
-| Open a folder | Double-click it, or click it in the folder tree, or type its path in the address bar and press Enter |
+| Open a folder | Double-click it, or click it in the folder tree, or type its path in the path box and press Enter |
 | Go back / up | Back and Up buttons, Alt+Left, Backspace |
-| Create a file or folder | **New File** / **New Folder** on the toolbar, or right-click an empty area |
-| Edit a text file | Double-click a `.txt`, `.md`, `.csv`, `.py`... file, or right-click → **Edit as Text**. Save with Ctrl+S |
+| Create a file or folder | **New File** (Ctrl+N) / **New Folder** (Ctrl+Shift+N), or right-click an empty area |
+| Edit a text file | Double-click a `.txt`, `.md`, `.csv`, `.c`... file, or right-click → **Edit as Text**. Save with Ctrl+S |
 | Rename | Select, press **F2** |
 | Copy / move | Select, **Ctrl+C** (copy) or **Ctrl+X** (cut), open the destination folder, **Ctrl+V** |
 | Delete | Select, press **Delete**. Items go to the Recycle Bin. **Shift+Delete** deletes permanently |
-| Undo | **Ctrl+Z** (the Undo button shows what will be undone) |
-| Restore a deleted item | **Recycle Bin** → select → **Restore** |
+| Undo | **Ctrl+Z** or the **Undo** button |
+| Restore a deleted item | **Recycle Bin** (Ctrl+B) → select → **Restore** |
 | Search | **Search** (Ctrl+F), fill in any filters, press Enter. Double-click a result to jump to it |
-| See what uses space | **Tree View** (Ctrl+T) on the current or selected folder |
+| See what uses space | **Tree View** (Ctrl+T), or right-click a folder → **Tree View of This Folder** |
 | See size / dates / make read-only | Select, **Properties** (Alt+Enter) |
-| Filter the current folder | Type in the "Filter this folder..." box (Ctrl+E) |
+| Show hidden files | **Hidden files** button or Ctrl+H |
+| Filter the current folder | Type in the Filter box (Ctrl+E) |
 
 Press **F1** inside the app for the full list of keyboard shortcuts.
 
@@ -90,31 +100,29 @@ Press **F1** inside the app for the full list of keyboard shortcuts.
 
 ## Data structures used
 
+All of them are written by hand in [`src/ds.c`](src/ds.c); GLib is only used for plain arrays, queues and hash tables.
+
 | Data structure | Used for | Why |
 |---|---|---|
-| **Stack** (×2) | Back / Forward navigation | The folder you left last is the first one Back returns to. O(1) push/pop |
-| **Bounded stack** (deque) | Undo history | The newest action is undone first. Memory is capped at 50 actions |
-| **N-ary tree** (`DirNode`) | Tree view, folder sizes | A folder hierarchy is a tree. One post-order pass totals every folder's size in O(n) |
-| **Trie** (prefix tree) | "Name starts with" / exact-name search | Walks only the letters typed, not every file name. O(P + k) |
-| **Hash maps** (dict) | Extension → files, path → details, Recycle Bin entries, icon cache | O(1) lookups |
-| **Heap** (`heapq`) | Largest files | Top 100 out of n files in O(n log k) without sorting everything |
-| **LRU cache** | Recent folders in Quick access | Keeps the 10 most recent, drops the oldest automatically |
-| **Iterative DFS** with an explicit stack | Scanning folders | Very deep folder trees cannot crash with a recursion error |
-
-All of them are in [`filemanager/core/datastructures.py`](filemanager/core/datastructures.py) and
-[`filemanager/core/index.py`](filemanager/core/index.py).
+| **Stack** (`FmStack`, ×2) | Back / Forward navigation | The folder you left last is the first one Back returns to. O(1) push/pop |
+| **Ring buffer** (`FmRing`) | Undo history | The newest action is undone first. Memory is capped at 50 actions; the oldest is dropped |
+| **N-ary tree** (`FmDirNode`) | Tree view, folder sizes | A folder hierarchy is a tree. One bottom-up pass totals every folder's size in O(n) |
+| **Trie** (`FmTrie`) | "Name starts with" search | Walks only the letters typed, not every file name. O(P + k) |
+| **Hash tables** (`GHashTable`) | Exact-name search, Recycle Bin entries | O(1) lookups |
+| **Min-heap** (`FmHeap`) | Largest files | Top k out of n files in O(n log k) without sorting everything |
+| **LRU cache** (`FmLru`) | Recent folders in Quick access | Keeps the 10 most recent, drops the oldest automatically |
+| **Iterative DFS** with an explicit stack | Scanning, copying and deleting folders | Very deep folder trees cannot overflow the call stack |
 
 ---
 
 ## Diagrams
 
 Flowcharts and system analysis & design diagrams are in **[docs/DIAGRAMS.md](docs/DIAGRAMS.md)**:
-system architecture, use case diagram, DFD level 0 and level 1, class diagram, three flowcharts (program flow, paste, search),
+system architecture, use case diagram, DFD level 0 and level 1, structure diagram, three flowcharts (program flow, paste, search),
 two sequence diagrams (delete + undo, search), a state diagram and a data structures map.
 
 To see them as pictures, or export them as PDF, open **[docs/diagrams.html](docs/diagrams.html)** in Chrome or Edge.
 It needs internet to draw the diagrams. Then press **Ctrl+P → Save as PDF**.
-After editing `DIAGRAMS.md`, rebuild the page with `python docs/build_diagrams_html.py`.
 
 ---
 
@@ -122,32 +130,33 @@ After editing `DIAGRAMS.md`, rebuild the page with `python docs/build_diagrams_h
 
 ```
 file-management-system/
-├── main.py                     entry point
-├── setup.bat / run.bat         one-click setup and start
-├── requirements.txt
-├── filemanager/
-│   ├── core/                   logic, no GUI code
-│   │   ├── datastructures.py   Stack, BoundedStack, Trie, DirNode tree, LRUCache
-│   │   ├── fs_ops.py           every file/folder operation + undo
-│   │   ├── recycle_bin.py      delete / restore / purge / empty
-│   │   ├── index.py            folder scan, search, sizes, largest files
-│   │   ├── history.py          back / forward / recent folders
-│   │   └── utils.py            name validation, size and date formatting
-│   └── ui/                     PySide6 interface
-│       ├── main_window.py      main window, toolbar, menus, file list
-│       ├── dialogs.py          editor, properties, search, tree view, recycle bin
-│       ├── file_model.py       table model, sorting, icon cache
-│       ├── workers.py          background threads
-│       └── style.py            look and feel
-├── tests/                      pytest suite (core + GUI)
-└── docs/                       diagrams, screenshots
+├── Makefile                build, test, run, dist
+├── setup.bat / run.bat     one-click setup and start
+├── src/
+│   ├── main.c              entry point, starts the GtkApplication
+│   ├── ds.c / ds.h         stack, ring buffer, trie, folder tree, LRU cache, heap
+│   ├── fsops.c / .h        every file/folder operation + undo
+│   ├── recyclebin.c / .h   delete / restore / purge / empty
+│   ├── scan.c / .h         folder scan, search, sizes, largest files
+│   ├── history.c / .h      back / forward / recent folders
+│   ├── util.c / .h         name checks, size and date formatting
+│   ├── window.c / .h       main window, toolbar, menus, file list, folder tree
+│   ├── dialogs.c / .h      editor, properties, search, tree view, recycle bin, help
+│   ├── item.c / .h         list rows and their emoji icons
+│   └── theme.c / .h        colours and fonts (CSS)
+├── tests/
+│   ├── test_core.c         logic tests (no window)
+│   └── test_gui.c          drives the real window
+└── docs/                   diagrams, screenshots
 ```
+
+`ds`, `fsops`, `recyclebin`, `scan`, `history` and `util` use only C and GLib (no GTK), so the logic is tested without opening a window.
 
 ## Notes
 
-- The Recycle Bin is the app's own. It lives in `%LOCALAPPDATA%\FileManager\RecycleBin`, so items deleted here
+- The Recycle Bin is the app's own. It lives in `%LOCALAPPDATA%\FileManagerC\RecycleBin`, so items deleted here
   are restored from the app, not from the Windows Recycle Bin.
+- Settings (window size, last folder, hidden files on/off) are saved in `%LOCALAPPDATA%\FileManagerC\settings.ini`.
 - Folders that Windows does not let your account read (some system folders) are skipped during search and tree view.
-  The app tells you how many were skipped.
-- Search and tree view stop after 500,000 items, so pointing them at a whole drive stays responsive.
+- Search and tree view stop after 1,000,000 items, so pointing them at a whole drive stays responsive.
   The app says when this happens.
