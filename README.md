@@ -724,6 +724,7 @@ It needs internet to draw the diagrams. Then press **Ctrl+P → Save as PDF**.
 file-management-system/
 ├── Makefile                build, test, run, dist
 ├── setup.bat / run.bat     one-click setup and start
+├── tools/copy-dlls.sh      used by make dist to collect the DLLs the app needs
 ├── src/
 │   ├── main.c              entry point, starts the GtkApplication
 │   ├── ds.c / ds.h         stack, ring buffer, trie, folder tree, LRU cache, heap

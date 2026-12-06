@@ -53,13 +53,13 @@ run: $(APP)
 dist: $(APP)
 	rm -rf build/dist && mkdir -p build/dist
 	cp $(APP) build/dist/
-	ldd $(APP) | grep -i ucrt64 | awk '{print $$3}' | xargs -I{} cp {} build/dist/
 	mkdir -p build/dist/share/glib-2.0/schemas
 	cp /ucrt64/share/glib-2.0/schemas/gschemas.compiled build/dist/share/glib-2.0/schemas/
 	cp -r /ucrt64/share/icons build/dist/share/
 	mkdir -p build/dist/lib build/dist/etc
 	cp -r /ucrt64/lib/gdk-pixbuf-2.0 build/dist/lib/
 	cp -r /ucrt64/etc/fonts build/dist/etc/
+	sh tools/copy-dlls.sh build/dist $(APP) build/dist/lib/gdk-pixbuf-2.0/*/loaders/*.dll
 
 clean:
 	rm -rf build
