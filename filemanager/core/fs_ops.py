@@ -256,8 +256,16 @@ class FileOperations:
                 errors.append(_friendly(e, path))
         if entries:
             ids = [e.id for e in entries]
-            self._record(f"Delete {len(entries)} item(s)", lambda: [self.bin.restore(i) for i in ids])
+            self._record(f"Delete {len(entries)} item(s)", lambda: self._restore_from_bin(ids))
         return entries, errors
+
+    def _restore_from_bin(self, ids):
+        # Items may have been restored or purged from the Recycle Bin window since the delete.
+        remaining = [i for i in ids if i in self.bin]
+        if not remaining:
+            raise FileOpError("The deleted items are no longer in the Recycle Bin.")
+        for entry_id in remaining:
+            self.bin.restore(entry_id)
 
     def delete_permanently(self, paths):
         """Delete items for good, skipping the recycle bin. Cannot be undone."""
@@ -301,6 +309,8 @@ class FileOperations:
         action = self._undo.pop()
         try:
             action.undo()
+        except FileOpError:
+            raise
         except (OSError, KeyError) as e:
             raise FileOpError(f"Could not undo '{action.description}': {e}") from e
         return action.description

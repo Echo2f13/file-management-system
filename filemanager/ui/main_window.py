@@ -2,9 +2,10 @@
 
 import os
 import string
+import subprocess
 
 from PySide6.QtCore import QDir, QFileSystemWatcher, QItemSelectionModel, QSettings, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileSystemModel, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar, QSplitter,
@@ -33,6 +34,21 @@ def _known_folder(name):
     return path if os.path.isdir(path) else None
 
 
+def _with_faded_disabled(icon, size=18):
+    """Fusion's disabled arrows look the same as enabled ones; draw a clearly faded copy."""
+    normal = icon.pixmap(size, size)
+    faded = QPixmap(normal.size())
+    faded.setDevicePixelRatio(normal.devicePixelRatio())
+    faded.fill(Qt.transparent)
+    painter = QPainter(faded)
+    painter.setOpacity(0.3)
+    painter.drawPixmap(0, 0, normal)
+    painter.end()
+    result = QIcon(icon)
+    result.addPixmap(faded, QIcon.Disabled)
+    return result
+
+
 def _drives():
     return [f"{letter}:\\" for letter in string.ascii_uppercase if os.path.exists(f"{letter}:\\")]
 
@@ -47,12 +63,14 @@ class MainWindow(QMainWindow):
         self.clipboard_cut = False
         self.task = None
         self.search_dialog = None
+        self.tree_dialogs = []  # open Tree View windows, closed together with the main window
         self.icons = IconCache()
 
         start = start_path or self.settings.value("last_folder", "") or os.path.expanduser("~")
         if not os.path.isdir(start):
             start = os.path.expanduser("~")
         self.nav = NavigationHistory(os.path.normpath(start))
+        self._shown_path = None  # the folder whose listing is in the model
 
         self.setWindowTitle(APP_NAME)
         self.resize(1200, 740)
@@ -82,7 +100,7 @@ class MainWindow(QMainWindow):
             else:
                 action.setShortcut(QKeySequence(shortcut))
         if icon is not None:
-            action.setIcon(self.style().standardIcon(icon))
+            action.setIcon(_with_faded_disabled(self.style().standardIcon(icon)))
         if tip or shortcut:
             keys = action.shortcut().toString()
             action.setToolTip(f"{tip or text}" + (f" ({keys})" if keys else ""))
@@ -113,7 +131,9 @@ class MainWindow(QMainWindow):
         self.search_action = self._action("Search", self.open_search, "Ctrl+F", S.SP_FileDialogContentsView,
                                           "Search this folder and its sub-folders")
         self.tree_action = self._action("Tree View", self.open_tree_view, "Ctrl+T", S.SP_DirLinkIcon,
-                                        "Folder tree with sizes, largest files, space by type")
+                                        "Folder tree of this folder with sizes, largest files, space by type")
+        self.tree_selected_action = self._action("Tree View of This Folder", self.open_tree_view_selected,
+                                                 None, S.SP_DirLinkIcon)
         self.bin_action = self._action("Recycle Bin", self.open_recycle_bin, "Ctrl+B", S.SP_TrashIcon)
         self.hidden_action = self._action("Show Hidden Files", self.toggle_hidden, "Ctrl+H")
         self.hidden_action.setCheckable(True)
@@ -319,7 +339,10 @@ class MainWindow(QMainWindow):
             self.watcher.removePaths(self.watcher.directories())
         self.watcher.addPath(path)
 
-        self.model.set_items(items)
+        if path != self._shown_path or items != self.model.items():
+            # A watcher refresh with nothing changed must not reset the list (scroll, focus, selection).
+            self.model.set_items(items)
+            self._shown_path = path
         self.address.setText(path)
         self.setWindowTitle(f"{os.path.basename(path) or path} - {APP_NAME}")
         tree_index = self.fs_model.index(path)
@@ -499,8 +522,11 @@ class MainWindow(QMainWindow):
 
     def show_in_explorer(self):
         items = self.selected_items()
-        target = items[0].path if items else self.nav.current
-        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(target) if items else target))
+        if items:
+            # Open the containing folder with the item highlighted, as Windows does.
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(items[0].path)])
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.nav.current))
 
     # ----- creating and renaming --------------------------------------------
 
@@ -516,44 +542,44 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: line.setSelection(0, len(stem)))
         return dialog.textValue() if dialog.exec() else None
 
+    def _name_loop(self, title, label, default, operation, select_stem=True):
+        """Ask for a name and run `operation(name)`. On a bad name, explain and ask again
+        with what was typed, so the user can fix it instead of starting over."""
+        name = default
+        while True:
+            name = self._ask_name(title, label, name, select_stem)
+            if name is None:
+                return None
+            try:
+                return operation(name)
+            except FileOpError as e:
+                QMessageBox.warning(self, title, str(e))
+
     def new_file(self):
         default = os.path.basename(unique_path(self.nav.current, "New Text Document.txt"))
-        name = self._ask_name("New File", "Name of the new file (include the extension, e.g. notes.txt):", default)
-        if name is None:
-            return
-        try:
-            path = self.ops.create_file(self.nav.current, name)
-        except FileOpError as e:
-            QMessageBox.warning(self, "New File", str(e))
-            return
-        self.navigate(self.nav.current, record=False, select=[path])
+        folder = self.nav.current
+        path = self._name_loop("New File", "Name of the new file (include the extension, e.g. notes.txt):",
+                               default, lambda name: self.ops.create_file(folder, name))
+        if path:
+            self.navigate(self.nav.current, record=False, select=[path])
 
     def new_folder(self):
         default = os.path.basename(unique_path(self.nav.current, "New folder"))
-        name = self._ask_name("New Folder", "Name of the new folder:", default, select_stem=False)
-        if name is None:
-            return
-        try:
-            path = self.ops.create_folder(self.nav.current, name)
-        except FileOpError as e:
-            QMessageBox.warning(self, "New Folder", str(e))
-            return
-        self.navigate(self.nav.current, record=False, select=[path])
+        folder = self.nav.current
+        path = self._name_loop("New Folder", "Name of the new folder:", default,
+                               lambda name: self.ops.create_folder(folder, name), select_stem=False)
+        if path:
+            self.navigate(self.nav.current, record=False, select=[path])
 
     def rename(self):
         items = self.selected_items()
         if len(items) != 1:
             return
         info = items[0]
-        name = self._ask_name("Rename", f"New name for '{info.name}':", info.name, select_stem=not info.is_dir)
-        if name is None:
-            return
-        try:
-            new_path = self.ops.rename(info.path, name)
-        except FileOpError as e:
-            QMessageBox.warning(self, "Rename", str(e))
-            return
-        self.navigate(self.nav.current, record=False, select=[new_path])
+        new_path = self._name_loop("Rename", f"New name for '{info.name}':", info.name,
+                                   lambda name: self.ops.rename(info.path, name), select_stem=not info.is_dir)
+        if new_path:
+            self.navigate(self.nav.current, record=False, select=[new_path])
 
     # ----- clipboard ---------------------------------------------------------
 
@@ -665,7 +691,8 @@ class MainWindow(QMainWindow):
 
     def open_search(self):
         if self.search_dialog is None:
-            self.search_dialog = SearchDialog(self.nav.current, self)
+            # No parent: a separate window the main window can sit in front of.
+            self.search_dialog = SearchDialog(self.nav.current)
             self.search_dialog.open_location.connect(self.show_path)
         else:
             self.search_dialog.root_edit.setText(self.nav.current)
@@ -674,13 +701,18 @@ class MainWindow(QMainWindow):
         self.search_dialog.activateWindow()
         self.search_dialog.name_edit.setFocus()
 
-    def open_tree_view(self):
-        items = self.selected_items()
-        root = items[0].path if len(items) == 1 and items[0].is_dir else self.nav.current
-        dialog = TreeViewDialog(root, self)
+    def open_tree_view(self, root=None):
+        dialog = TreeViewDialog(root or self.nav.current)  # separate window, like Search
         dialog.open_location.connect(self.show_path)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self.tree_dialogs.remove(dialog) if dialog in self.tree_dialogs else None)
+        self.tree_dialogs.append(dialog)
         dialog.show()
+
+    def open_tree_view_selected(self):
+        items = self.selected_items()
+        if len(items) == 1 and items[0].is_dir:
+            self.open_tree_view(items[0].path)
 
     def open_recycle_bin(self):
         dialog = RecycleBinDialog(self.ops, self)
@@ -726,7 +758,7 @@ class MainWindow(QMainWindow):
             menu.addActions([self.delete_action, self.delete_perm_action])
             menu.addSeparator()
             if len(items) == 1 and items[0].is_dir:
-                menu.addAction(self.tree_action)
+                menu.addAction(self.tree_selected_action)
             menu.addAction(self.show_in_explorer_action)
             menu.addAction(self.properties_action)
         else:
@@ -748,4 +780,7 @@ class MainWindow(QMainWindow):
             return
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("last_folder", self.nav.current)
+        # Search and Tree View are separate windows; close them with the app.
+        for dialog in list(self.tree_dialogs) + ([self.search_dialog] if self.search_dialog else []):
+            dialog.close()
         event.accept()

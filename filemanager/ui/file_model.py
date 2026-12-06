@@ -3,6 +3,7 @@
 import os
 
 from PySide6.QtCore import QAbstractTableModel, QFileInfo, QModelIndex, QSortFilterProxyModel, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QFileIconProvider
 
 from ..core.utils import format_size, format_time
@@ -12,6 +13,8 @@ NAME, SIZE, TYPE, MODIFIED, CREATED = range(len(COLUMNS))
 
 INFO_ROLE = Qt.UserRole + 1  # the FileInfo of a row
 SORT_ROLE = Qt.UserRole + 2  # a value that sorts correctly (bytes, timestamps)
+
+HIDDEN_COLOR = QColor("#9ca3af")
 
 # These carry their own icon, so they cannot share one icon per extension.
 OWN_ICON_EXTENSIONS = {".exe", ".lnk", ".ico", ".url", ".msi", ".scr"}
@@ -60,8 +63,6 @@ class FileTableModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
             return COLUMNS[section]
-        if orientation == Qt.Horizontal and role == Qt.TextAlignmentRole and section == SIZE:
-            return int(Qt.AlignRight | Qt.AlignVCenter)
         return None
 
     def data(self, index, role=Qt.DisplayRole):
@@ -88,7 +89,7 @@ class FileTableModel(QAbstractTableModel):
             flags = [f for f, on in (("read-only", info.readonly), ("hidden", info.hidden)) if on]
             return info.path + (f"\n({', '.join(flags)})" if flags else "")
         elif role == Qt.ForegroundRole and info.hidden:
-            return Qt.gray
+            return HIDDEN_COLOR
         elif role == INFO_ROLE:
             return info
         elif role == SORT_ROLE:

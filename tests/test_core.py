@@ -177,6 +177,20 @@ def test_delete_permanently_handles_readonly(ops, work):
     assert not os.path.exists(path)
 
 
+def test_undo_delete_after_items_left_the_bin(ops, work):
+    a = ops.create_file(work, "a.txt")
+    b = ops.create_file(work, "b.txt")
+    entries, _ = ops.delete([a, b])
+    ops.bin.restore(entries[0].id)  # restored by hand from the Recycle Bin window
+    ops.undo()  # brings back only what is still in the bin
+    assert os.path.exists(a) and os.path.exists(b)
+
+    entries, _ = ops.delete([a])
+    ops.bin.purge(entries[0].id)
+    with pytest.raises(FileOpError, match="no longer in the Recycle Bin"):
+        ops.undo()
+
+
 def test_undo_with_nothing_to_undo(ops):
     with pytest.raises(FileOpError):
         ops.undo()

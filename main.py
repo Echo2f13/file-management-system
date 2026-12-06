@@ -7,24 +7,19 @@
 import os
 import sys
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from filemanager import APP_NAME
 from filemanager.core.fs_ops import FileOperations
 from filemanager.core.recycle_bin import RecycleBin
 from filemanager.ui.main_window import MainWindow
-from filemanager.ui.style import STYLESHEET
+from filemanager.ui.style import apply_theme
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    # The stylesheet is a light theme, so keep Windows dark mode from mixing in dark menus and checkboxes.
-    if hasattr(Qt, "ColorScheme"):
-        app.styleHints().setColorScheme(Qt.ColorScheme.Light)
-    app.setStyle("Fusion")
-    app.setStyleSheet(STYLESHEET)
+    apply_theme(app)
 
     try:
         ops = FileOperations(RecycleBin())

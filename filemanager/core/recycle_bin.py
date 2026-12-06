@@ -135,3 +135,6 @@ class RecycleBin:
 
     def __len__(self):
         return len(self._entries)
+
+    def __contains__(self, entry_id):
+        return entry_id in self._entries

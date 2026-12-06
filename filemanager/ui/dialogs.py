@@ -21,8 +21,12 @@ NODE_ROLE = Qt.UserRole + 10
 SIZE_UNITS = {"KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}
 
 
-def _button(text, primary=False, danger=False):
+def _button(text, primary=False, danger=False, default=False):
     button = QPushButton(text)
+    # Qt presses a dialog's "default" button when Enter is hit in any field. Only the
+    # button marked default=True may react to Enter, never e.g. "Clear" or "Empty bin".
+    button.setAutoDefault(False)
+    button.setDefault(default)
     if primary:
         button.setProperty("primary", True)
     if danger:
@@ -104,7 +108,7 @@ class EditorDialog(QDialog):
         save = _button("Save", primary=True)
         save.clicked.connect(self.save)
         close = _button("Close")
-        close.clicked.connect(self.close)
+        close.clicked.connect(self.reject)
         QShortcut(QKeySequence.Save, self, activated=self.save)
 
         bottom = QHBoxLayout()
@@ -135,16 +139,20 @@ class EditorDialog(QDialog):
         self.editor.document().setModified(False)
         return True
 
-    def closeEvent(self, event):
+    def reject(self):
+        # Esc, the Close button and the window's X all end up here, so unsaved text is never lost silently.
         if self.editor.document().isModified():
             answer = QMessageBox.question(
                 self, "Unsaved changes", f"Save changes to '{os.path.basename(self.path)}'?",
                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
             )
             if answer == QMessageBox.Cancel or (answer == QMessageBox.Save and not self.save()):
-                event.ignore()
                 return
-        event.accept()
+        super().reject()
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.reject()
 
 
 # ----- properties ------------------------------------------------------------
@@ -182,9 +190,11 @@ class PropertiesDialog(QDialog):
         form.setLabelAlignment(Qt.AlignRight)
         form.addRow("Name:", QLabel(f"<b>{self.info.name}</b>"))
         form.addRow("Type:", QLabel(file_type(path, self.info.is_dir)))
-        location = QLabel(os.path.dirname(path) or path)
-        location.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        location.setWordWrap(True)
+        # A read-only field keeps long paths on one line (a wrapping label breaks them at odd places) and copies cleanly.
+        location = QLineEdit(os.path.dirname(path) or path)
+        location.setReadOnly(True)
+        location.setCursorPosition(0)
+        location.setMinimumWidth(380)
         form.addRow("Location:", location)
         self.size_label = QLabel(self._size_text(self.info.size) if not self.info.is_dir else "Calculating...")
         form.addRow("Size:", self.size_label)
@@ -265,12 +275,10 @@ class SearchDialog(QDialog):
         browse.clicked.connect(self._browse)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("Part of the name, e.g. report")
-        self.name_edit.returnPressed.connect(self.search)
         self.mode = QComboBox()
         self.mode.addItems(["Contains", "Starts with", "Exact name"])
         self.ext_edit = QLineEdit()
         self.ext_edit.setPlaceholderText("e.g. txt, pdf, docx (empty = any)")
-        self.ext_edit.returnPressed.connect(self.search)
         self.kind = QComboBox()
         self.kind.addItems(["Files and folders", "Files only", "Folders only"])
 
@@ -304,8 +312,9 @@ class SearchDialog(QDialog):
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
 
-        self.search_button = _button("Search", primary=True)
-        self.search_button.clicked.connect(self.search)
+        # Enter in any filter field presses Search.
+        self.search_button = _button("Search", primary=True, default=True)
+        self.search_button.clicked.connect(lambda: self.search())
         self.rescan_button = _button("Rescan folder")
         self.rescan_button.setToolTip("Scan the folder again to pick up changes")
         self.rescan_button.clicked.connect(lambda: self.search(force_rescan=True))
@@ -672,7 +681,7 @@ class RecycleBinDialog(QDialog):
         self.purge_button.clicked.connect(self.purge)
         self.empty_button = _button("Empty Recycle Bin", danger=True)
         self.empty_button.clicked.connect(self.empty)
-        close = _button("Close")
+        close = _button("Close", default=True)
         close.clicked.connect(self.close)
         self.summary = _label("", muted=True)
 
@@ -700,6 +709,9 @@ class RecycleBinDialog(QDialog):
             self.table.setItem(row, 2, SortableItem(format_time(entry.deleted_at), entry.deleted_at))
             self.table.setItem(row, 3, _size_item(entry.size))
         self.table.setSortingEnabled(True)
+        # Never leave a row selected that the user did not pick, or the next click could purge it.
+        self.table.clearSelection()
+        self.table.setCurrentItem(None)
         self.summary.setText(f"{len(entries)} item(s), {format_size(self.ops.bin.total_size())}")
         self._update_buttons()
 
@@ -727,9 +739,11 @@ class RecycleBinDialog(QDialog):
         ids = self._selected_ids()
         if not ids:
             return
+        names = [e.name for e in self.ops.bin.entries() if e.id in ids]
+        what = f"'{names[0]}'" if len(names) == 1 else f"these {len(names)} items"
         answer = QMessageBox.warning(
             self, "Delete permanently",
-            f"Permanently delete {len(ids)} item(s)?\nThis cannot be undone.",
+            f"Permanently delete {what}?\nThis cannot be undone.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
@@ -773,6 +787,9 @@ SHORTCUTS = [
     ("Back / Forward", "Alt+Left / Alt+Right"),
     ("Up one folder", "Backspace / Alt+Up"),
     ("Refresh", "F5"),
+    ("Tree view (folder sizes)", "Ctrl+T"),
+    ("Recycle Bin", "Ctrl+B"),
+    ("This list of shortcuts", "F1"),
     ("Properties", "Alt+Enter"),
     ("Show hidden files", "Ctrl+H"),
 ]
