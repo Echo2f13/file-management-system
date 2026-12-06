@@ -37,7 +37,10 @@
 <a href="#d9">9. Sequence diagram: delete and undo</a>
 <a href="#d10">10. Sequence diagram: search</a>
 <a href="#d11">11. State diagram: life of a file</a>
-<a href="#d12">12. Data structures map</a></nav>
+<a href="#d12">12. Data structures map</a>
+<a href="#d13">13. Flowchart: compress and extract (Huffman coding)</a>
+<a href="#d14">14. Flowchart: compare two text files (Hirschberg LCS)</a>
+<a href="#d15">15. How the fast search works (suffix array + Two-Way)</a></nav>
 <section id="d1"><h2>1. System architecture</h2>
 <div class="mermaid">
 flowchart TB
@@ -55,6 +58,9 @@ flowchart TB
         BIN[recyclebin.c&lt;br/&gt;delete, restore, purge]
         DS[ds.c&lt;br/&gt;FmStack, FmRing, FmTrie,&lt;br/&gt;FmDirNode, FmLru, FmHeap]
         UT[util.c&lt;br/&gt;name checks, formatting]
+        STR[strsearch.c&lt;br/&gt;suffix array SA-IS,&lt;br/&gt;Two-Way matching]
+        HUF[huffman.c&lt;br/&gt;compress / extract]
+        DIF[textdiff.c&lt;br/&gt;LCS compare]
     end
     subgraph STORE[&quot;Storage layer&quot;]
         FS[(Windows file system&lt;br/&gt;real files and folders)]
@@ -76,6 +82,12 @@ flowchart TB
     OPS --&gt; BIN
     OPS --&gt; DS
     OPS --&gt; UT
+    IDX --&gt; STR
+    DLG --&gt; STR
+    DLG --&gt; DIF
+    TASK --&gt; HUF
+    HUF --&gt; FS
+    DIF --&gt; FS
     NAV --&gt; DS
     IDX --&gt; DS
     OPS --&gt; FS
@@ -108,12 +120,20 @@ flowchart LR
         UC15([Restore from Recycle Bin])
         UC16([Empty Recycle Bin])
         UC17([Filter current folder])
+        UC18([Compress file])
+        UC19([Extract .huf file])
+        UC20([Compare two text files])
+        UC21([Search text inside files])
         UCV([Check name])
         UCC([Confirm action])
     end
 
     User --- UC1 &amp; UC2 &amp; UC3 &amp; UC4 &amp; UC5 &amp; UC6 &amp; UC7 &amp; UC8 &amp; UC9
     User --- UC10 &amp; UC11 &amp; UC12 &amp; UC13 &amp; UC14 &amp; UC15 &amp; UC16 &amp; UC17
+    User --- UC18 &amp; UC19 &amp; UC20 &amp; UC21
+    UC21 -. extends .-&gt; UC12
+    UC18 -. include .-&gt; UC11
+    UC19 -. include .-&gt; UC11
 
     UC3 -. include .-&gt; UCV
     UC4 -. include .-&gt; UCV
@@ -250,6 +270,9 @@ classDiagram
         +GPtrArray* all
         +FmTrie* name_trie
         +GHashTable* by_name
+        +guint8* sa_text
+        +gint32* sa
+        +gint32* sa_starts
         +int n_files
         +int n_dirs
         +gboolean truncated
@@ -328,6 +351,37 @@ classDiagram
         +run in thread
         +cancel with GCancellable
     }
+    class SuffixArray {
+        +fm_suffix_array(text, n) gint32*
+        +fm_suffix_range(text, sa, n, pattern) count
+    }
+    class FmFinder {
+        +guint8* x
+        +gssize ell
+        +gssize period
+        +gssize rare
+        +fm_finder_find(text, n, from) gssize
+        +fm_file_find_text(path) FmTextHit
+    }
+    class Huffman {
+        +fm_huffman_compress(path) char*
+        +fm_huffman_extract(path) char*
+    }
+    class FmHuffStats {
+        +gint64 original_size
+        +gint64 packed_size
+        +double bits_per_byte
+        +GPtrArray* codes
+    }
+    class FmDiff {
+        +char** a
+        +char** b
+        +GArray* lines
+        +gint32 same
+        +gint32 removed
+        +gint32 added
+        +fm_diff_files(a, b) FmDiff*
+    }
 
     FmOps o-- FmRecycleBin
     FmOps *-- FmRing
@@ -347,6 +401,11 @@ classDiagram
     FmWindow ..&gt; GTask
     Dialogs --&gt; FmScan
     Dialogs ..&gt; GTask
+    FmScan ..&gt; SuffixArray : contains search
+    Dialogs ..&gt; FmFinder : text inside files
+    Dialogs ..&gt; FmDiff : compare window
+    FmWindow ..&gt; Huffman : compress / extract
+    Huffman ..&gt; FmHuffStats : creates
 </div>
 </section>
 <section id="d6"><h2>6. Flowchart: overall program flow</h2>
@@ -424,12 +483,18 @@ flowchart TD
     F --&gt; G{Stopped or&lt;br/&gt;1,000,000 items?}
     G -- No --&gt; E
     G -- Yes --&gt; G1[Walk the list backwards:&lt;br/&gt;folder sizes bottom-up]
-    G1 --&gt; H{Choose candidate set}
+    G1 --&gt; G2[Build indexes: trie, name table,&lt;br/&gt;suffix array with SA-IS]
+    G2 --&gt; H{Choose candidate set}
     H -- &quot;Starts with&quot; --&gt; H1[Trie prefix lookup]
     H -- &quot;Exact name&quot; --&gt; H2[Hash table lookup]
-    H -- &quot;Contains / no name&quot; --&gt; H3[All items]
-    H1 &amp; H2 &amp; H3 --&gt; I[Filter by type, extension, size, date]
-    I --&gt; J[Show in table with count]
+    H -- &quot;Contains&quot; --&gt; H4[Suffix array:&lt;br/&gt;2 binary searches]
+    H -- &quot;No name&quot; --&gt; H3[All items]
+    H1 &amp; H2 &amp; H3 &amp; H4 --&gt; I[Filter by type, extension, size, date]
+    I --&gt; K{Containing text given?}
+    K -- No --&gt; J[Show in table with count and time]
+    K -- Yes --&gt; L[GTask thread: for each file,&lt;br/&gt;map it and run Two-Way + rare-byte skip]
+    L --&gt; M[Keep files that contain it,&lt;br/&gt;with line number and preview]
+    M --&gt; J
     J --&gt; Z
 </div>
 </section>
@@ -494,8 +559,17 @@ sequenceDiagram
         T--&gt;&gt;SD: finished(FmScan)
     end
     SD-&gt;&gt;SC: fm_scan_search(criteria)
+    SC-&gt;&gt;SC: suffix array range (contains),&lt;br/&gt;trie (starts with) or hash (exact)
     SC--&gt;&gt;SD: matching FmDirNodes
-    SD-&gt;&gt;User: results table and count
+    opt &quot;Containing&quot; text given
+        SD-&gt;&gt;T: look inside each matching file
+        loop each file
+            T-&gt;&gt;FS: map the file
+            T-&gt;&gt;T: Two-Way search (rare-byte skip)
+        end
+        T--&gt;&gt;SD: files with line number + preview
+    end
+    SD-&gt;&gt;User: results table, count and time
     User-&gt;&gt;SD: double-click a result
     SD-&gt;&gt;MW: fm_window_show_path(path)
     MW-&gt;&gt;MW: open the parent folder, select the item
@@ -535,6 +609,12 @@ flowchart LR
     subgraph Bin[&quot;recyclebin.c&quot;]
         H3[GHashTable: id → FmBinEntry]
     end
+    subgraph Algo[&quot;strsearch.c / huffman.c / textdiff.c&quot;]
+        SA[Suffix array of all names&lt;br/&gt;built with SA-IS]
+        TW[Two-Way pattern&lt;br/&gt;critical factorization]
+        HT[Huffman tree + min-heap]
+        DP[LCS table: two rows only&lt;br/&gt;Hirschberg]
+    end
 </div>
 <table><tr><th>Data structure</th><th>Where</th><th>Why it fits</th><th>Cost</th></tr>
 <tr><td>Stack (two of them)</td><td>FmHistory back / forward</td><td>Last folder visited is the first one you go back to</td><td>push/pop O(1)</td></tr>
@@ -545,6 +625,76 @@ flowchart LR
 <tr><td>Min-heap (FmHeap)</td><td>Largest files report</td><td>Top-k without sorting everything</td><td>O(n log k)</td></tr>
 <tr><td>LRU cache (FmLru, queue + hash table)</td><td>Recent folders in Quick access</td><td>Keeps the 10 most recent, drops the oldest automatically</td><td>O(1) lookup, O(k) reorder</td></tr>
 <tr><td>Iterative DFS with an explicit stack</td><td>Folder scanning, copy, delete</td><td>Very deep folders cannot overflow the C call stack</td><td>O(n)</td></tr>
+<tr><td>Suffix array (SA-IS)</td><td>&quot;Name contains&quot; search</td><td>Every substring of every name is the start of some suffix, so all matches sit together in the sorted array: find the block with binary search</td><td>build O(n), search O(m log n + k)</td></tr>
+<tr><td>Two-Way string matching + rare-byte skip</td><td>Text inside files</td><td>Linear even on the worst inputs, O(1) extra memory; memchr jumps to the rarest letter so most bytes are never compared</td><td>O(n + m)</td></tr>
+<tr><td>Min-heap + binary tree (Huffman)</td><td>Compress / Extract</td><td>Greedy: joining the two rarest groups first gives the shortest possible average code</td><td>O(n + k log k)</td></tr>
+<tr><td>Dynamic programming, two rows (Hirschberg)</td><td>Compare two text files</td><td>Longest common subsequence of the lines without the full n × m table</td><td>O(n·m) time, O(n + m) memory</td></tr>
+<tr><td>Hash table (line → number)</td><td>Compare two text files</td><td>Compares two lines in O(1) instead of character by character</td><td>O(1) average</td></tr>
+</table></section>
+<section id="d13"><h2>13. Flowchart: compress and extract (Huffman coding)</h2>
+<div class="mermaid">
+flowchart TD
+    A([Compress pressed]) --&gt; B[Pass 1: read the file,&lt;br/&gt;count each byte value 0..255]
+    B --&gt; C[Put every byte value that appears&lt;br/&gt;into a min-heap, ordered by count]
+    C --&gt; D{More than one&lt;br/&gt;group in the heap?}
+    D -- Yes --&gt; E[Take the two rarest groups,&lt;br/&gt;join them under a new tree node&lt;br/&gt;count = sum, push it back]
+    E --&gt; D
+    D -- No --&gt; F[Code of a byte = path from the root:&lt;br/&gt;left = 0, right = 1]
+    F --&gt; G[Write header: magic, size, name,&lt;br/&gt;byte counts]
+    G --&gt; H[Pass 2: write every byte as its code,&lt;br/&gt;bit by bit]
+    H --&gt; I[Show sizes, % saved, code table;&lt;br/&gt;Undo can remove the .huf]
+    I --&gt; Z([Done])
+
+    X([Extract pressed]) --&gt; X1{Header says&lt;br/&gt;FMHUF01?}
+    X1 -- No --&gt; X2[Error: not made with Compress] --&gt; Z
+    X1 -- Yes --&gt; X3[Read the counts, build the&lt;br/&gt;same tree the same way]
+    X3 --&gt; X4[Read bits: 0 = left, 1 = right;&lt;br/&gt;at a leaf write that byte, go back to the root]
+    X4 --&gt; X5{Got the original size?}
+    X5 -- No, file ended --&gt; X6[Error: damaged, delete the half file] --&gt; Z
+    X5 -- Yes --&gt; Z
+</div>
+</section>
+<section id="d14"><h2>14. Flowchart: compare two text files (Hirschberg LCS)</h2>
+<div class="mermaid">
+flowchart TD
+    A([Compare pressed]) --&gt; B[Read both files as text,&lt;br/&gt;split into lines]
+    B --&gt; C[Hash table: give equal lines&lt;br/&gt;equal numbers]
+    C --&gt; D[Match the common first and last lines&lt;br/&gt;straight away]
+    D --&gt; E[&quot;hirschberg(A, B)&quot;]
+    E --&gt; F{A has 0 or 1 lines?}
+    F -- Yes --&gt; G[Trivial: match the line if B has it]
+    F -- No --&gt; H[Cut A in the middle]
+    H --&gt; I[Forward DP over the top half:&lt;br/&gt;LCS lengths, two rows only]
+    I --&gt; J[Backward DP over the bottom half]
+    J --&gt; K[k = where the two rows add up the most:&lt;br/&gt;the best path crosses the middle there]
+    K --&gt; L[&quot;hirschberg(top half, B[..k])&lt;br/&gt;hirschberg(bottom half, B[k..])&quot;]
+    L --&gt; E
+    G --&gt; M[Matched pairs = the LCS = lines that stayed]
+    M --&gt; N[Between two matches: lines only in A are removed,&lt;br/&gt;lines only in B are added]
+    N --&gt; O[Show side by side: red removed, green added,&lt;br/&gt;grey filler keeps rows aligned]
+    O --&gt; Z([Done])
+</div>
+</section>
+<section id="d15"><h2>15. How the fast search works (suffix array + Two-Way)</h2>
+<div class="mermaid">
+flowchart LR
+    subgraph Names[&quot;Name contains &#x27;port&#x27; (suffix array)&quot;]
+        N1[&quot;All names glued:&lt;br/&gt;report.txt|import.c|photo.jpg|...&quot;] --&gt; N2[&quot;Suffix array: every suffix,&lt;br/&gt;sorted (SA-IS, O(n))&quot;]
+        N2 --&gt; N3[&quot;Binary search: first suffix ≥ &#x27;port&#x27;&lt;br/&gt;and first suffix after the &#x27;port...&#x27; block&quot;]
+        N3 --&gt; N4[&quot;Every suffix in the block starts with &#x27;port&#x27;&lt;br/&gt;→ map each back to its name&quot;]
+    end
+    subgraph Text[&quot;Text inside files (Two-Way)&quot;]
+        T1[&quot;Pattern cut at its critical factorization&lt;br/&gt;x = u · v&quot;] --&gt; T2[&quot;memchr jumps to the next&lt;br/&gt;rarest byte of the pattern&quot;]
+        T2 --&gt; T3[&quot;Compare v left to right,&lt;br/&gt;then u right to left&quot;]
+        T3 -- mismatch --&gt; T4[&quot;Safe shift (never misses a match),&lt;br/&gt;memory for periodic patterns&quot;]
+        T4 --&gt; T2
+        T3 -- all equal --&gt; T5[Match: line number + preview]
+    end
+</div>
+<table><tr><th>Task</th><th>Old way</th><th>Now</th></tr>
+<tr><td>Find the names containing &quot;report&quot;</td><td>read all 500,000 names: about 6 ms</td><td>suffix array: about 0.0002 ms to find the block, then time proportional to the number of matches</td></tr>
+<tr><td>Text in a 200 MB file</td><td>simple loop: about 120 ms</td><td>Two-Way + rare-byte skip: about 20 ms (10 GB/s), the same speed as the C library&#x27;s tuned strstr</td></tr>
+<tr><td>Worst case: &quot;aaa...ab&quot; in 20 MB of &quot;a&quot;</td><td>C library strstr: 2,174 ms</td><td>Two-Way: 1.4 ms</td></tr>
 </table></section>
 <script type="module">
   import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";

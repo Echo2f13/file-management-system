@@ -4,6 +4,7 @@
 
 #include <gtk/gtk.h>
 
+#include "huffman.h"
 #include "window.h"
 
 /* A message with an OK button. */
@@ -26,6 +27,12 @@ void fm_search_open(FmWindow *win);
 void fm_tree_view_open(FmWindow *win, const char *root);
 void fm_recycle_bin_open(FmWindow *win);
 void fm_shortcuts_show(GtkWindow *parent);
+
+/* Compress result: sizes and the Huffman code table. Takes ownership of stats. */
+void fm_huffman_result_show(GtkWindow *parent, FmHuffStats *stats);
+
+/* Side-by-side comparison of two text files (LCS, see textdiff.h). */
+void fm_compare_open(FmWindow *win, const char *path_a, const char *path_b);
 void fm_about_show(GtkWindow *parent);
 
 #endif

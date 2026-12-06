@@ -6,6 +6,8 @@
 
 #include "item.h"
 #include "scan.h"
+#include "strsearch.h"
+#include "textdiff.h"
 #include "util.h"
 
 #define SCAN_LIMIT 1000000 /* items; stops runaway scans of a whole huge disk */
@@ -80,6 +82,7 @@ static GtkWidget *spring(void)
 static GtkWidget *scrolled(GtkWidget *child)
 {
     GtkWidget *s = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_has_frame(GTK_SCROLLED_WINDOW(s), TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(s), child);
     gtk_widget_set_vexpand(s, TRUE);
     return s;
@@ -602,6 +605,11 @@ static char *node_percent(FmItem *i)
     return g_strdup_printf("%.1f %%", parent->size ? 100.0 * (double)i->node->size / (double)parent->size : 0.0);
 }
 
+static char *note_text(FmItem *i)
+{
+    return g_strdup(i->note ? i->note : "");
+}
+
 static char *node_items(FmItem *i)
 {
     if (!i->node->is_dir)
@@ -644,17 +652,20 @@ static void result_activated(GtkColumnView *view, guint pos, FmWindow *win)
 typedef struct {
     FmWindow *win;
     GtkWindow *window;
-    GtkWidget *root, *name, *match, *exts, *kind;
+    GtkWidget *root, *name, *match, *exts, *kind, *text;
     GtkWidget *min_on, *min_value, *min_unit, *max_on, *max_value, *max_unit;
     GtkWidget *after_on, *after, *before_on, *before;
     GtkWidget *status, *search_btn, *stop_btn, *rescan_btn;
     GListStore *results;
+    GtkColumnViewColumn *found_col; /* "Found text", only shown for text searches */
+    GtkColumnViewColumn *folder_col; /* made narrower to leave room for "Found text" */
     FmScan *scan;     /* the folder read into memory; searches reuse it */
     char *scan_root;
     gboolean scan_hidden;
     GCancellable *cancel;
-    gboolean scanning, destroyed, search_after_scan;
+    gboolean scanning, grepping, destroyed, search_after_scan;
     volatile gint progress;
+    int grep_total;
     guint progress_timer;
 } Search;
 
@@ -697,12 +708,25 @@ static gint64 parse_date(const char *text, gboolean end_of_day)
     return t;
 }
 
+/* Puts FmItems in the results list (takes the array). */
+static void show_results(Search *s, GPtrArray *items, gboolean with_text)
+{
+    gtk_column_view_column_set_visible(s->found_col, with_text);
+    gtk_column_view_column_set_fixed_width(s->folder_col, with_text ? 170 : 360);
+    g_list_store_splice(s->results, 0, g_list_model_get_n_items(G_LIST_MODEL(s->results)), items->pdata, items->len);
+    g_ptr_array_unref(items);
+}
+
+static void start_grep(Search *s, GPtrArray *nodes, const char *pattern);
+
 static void run_search(Search *s)
 {
     FmCriteria c = {0};
-    GPtrArray *found;
+    GPtrArray *found, *items;
     char **exts = fm_parse_extensions(gtk_editable_get_text(GTK_EDITABLE(s->exts)));
-    gpointer *rows;
+    const char *want = gtk_editable_get_text(GTK_EDITABLE(s->text));
+    gint64 started;
+    double ms;
     char *msg;
 
     c.name = gtk_editable_get_text(GTK_EDITABLE(s->name));
@@ -727,22 +751,129 @@ static void run_search(Search *s)
             return;
         }
     }
+    if (*want)
+        c.kind = FM_KIND_FILES; /* only files have text inside */
+    started = g_get_monotonic_time();
     found = fm_scan_search(s->scan, &c);
-    rows = g_new(gpointer, found->len);
+    ms = (double)(g_get_monotonic_time() - started) / 1000.0;
+    g_strfreev(exts);
+    if (*want) {
+        start_grep(s, found, want); /* the names only narrowed it down; now look inside */
+        return;
+    }
+    items = g_ptr_array_new_with_free_func(g_object_unref);
     for (guint i = 0; i < found->len; i++)
-        rows[i] = fm_item_new_node(g_ptr_array_index(found, i));
-    g_list_store_splice(s->results, 0, g_list_model_get_n_items(G_LIST_MODEL(s->results)), rows, found->len);
-    for (guint i = 0; i < found->len; i++)
-        g_object_unref(rows[i]);
-    msg = g_strdup_printf("Found %u item(s)  (searched %d files and %d folders%s).  "
+        g_ptr_array_add(items, fm_item_new_node(g_ptr_array_index(found, i)));
+    show_results(s, items, FALSE);
+    msg = g_strdup_printf("Found %u item(s) in %.2f ms  (searched %d files and %d folders%s).  "
                           "Double-click one to go there.",
-                          found->len, s->scan->n_files, s->scan->n_dirs,
+                          found->len, ms, s->scan->n_files, s->scan->n_dirs,
                           s->scan->truncated ? ", stopped at the limit" : "");
     gtk_label_set_text(GTK_LABEL(s->status), found->len ? msg : "No matches. Try different filters.");
     g_free(msg);
-    g_free(rows);
     g_ptr_array_unref(found);
-    g_strfreev(exts);
+}
+
+/* ----- looking inside files (in a thread) ----- */
+
+typedef struct {
+    Search *s;
+    GPtrArray *nodes; /* files whose names passed the filters (owned by s->scan) */
+    char *pattern;
+    GPtrArray *items; /* FmItem* for every file that contains the text */
+    gint64 started;
+} Grep;
+
+static void grep_free(Grep *g)
+{
+    g_ptr_array_unref(g->nodes);
+    g_free(g->pattern);
+    g_ptr_array_unref(g->items);
+    g_free(g);
+}
+
+static void grep_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancel)
+{
+    Grep *g = data;
+    FmFinder *finder = fm_finder_new(g->pattern, TRUE); /* Two-Way + rare-byte skip */
+    (void)src;
+    for (guint i = 0; i < g->nodes->len && !g_cancellable_is_cancelled(cancel); i++) {
+        FmDirNode *n = g_ptr_array_index(g->nodes, i);
+        FmTextHit hit;
+        if (fm_file_find_text(finder, n->path, &hit, NULL)) {
+            FmItem *item = fm_item_new_node(n);
+            item->note = hit.count > 1
+                             ? g_strdup_printf("line %" G_GINT64_FORMAT ":  %s   (%d times)", hit.line, hit.preview, hit.count)
+                             : g_strdup_printf("line %" G_GINT64_FORMAT ":  %s", hit.line, hit.preview);
+            g_ptr_array_add(g->items, item);
+            g_free(hit.preview);
+        }
+        g_atomic_int_set(&g->s->progress, (gint)i + 1);
+    }
+    fm_finder_free(finder);
+    g_task_return_boolean(task, TRUE);
+}
+
+static gboolean grep_progress(gpointer data)
+{
+    Search *s = data;
+    char *msg = g_strdup_printf("Looking inside files... %d of %d", g_atomic_int_get(&s->progress), s->grep_total);
+    gtk_label_set_text(GTK_LABEL(s->status), msg);
+    g_free(msg);
+    return G_SOURCE_CONTINUE;
+}
+
+static void search_set_busy(Search *s, gboolean busy);
+
+static void grep_done(GObject *src, GAsyncResult *res, gpointer data)
+{
+    Grep *g = data;
+    Search *s = g->s;
+    gboolean stopped = g_cancellable_is_cancelled(s->cancel);
+    double ms = (double)(g_get_monotonic_time() - g->started) / 1000.0;
+    guint looked = (guint)g_atomic_int_get(&s->progress), found = g->items->len;
+    char *msg;
+    (void)src;
+    (void)res;
+
+    s->grepping = FALSE;
+    g_clear_handle_id(&s->progress_timer, g_source_remove);
+    if (s->destroyed) {
+        grep_free(g);
+        search_free(s);
+        return;
+    }
+    search_set_busy(s, FALSE);
+    show_results(s, g_ptr_array_ref(g->items), TRUE);
+    msg = g_strdup_printf("%sFound the text in %u file(s), looked inside %u in %.0f ms.  Double-click one to go there.",
+                          stopped ? "Stopped. " : "", found, looked, ms);
+    gtk_label_set_text(GTK_LABEL(s->status), found || stopped ? msg : "No file contains that text.");
+    g_free(msg);
+    grep_free(g);
+}
+
+static void start_grep(Search *s, GPtrArray *nodes, const char *pattern)
+{
+    Grep *g = g_new0(Grep, 1);
+    GTask *task;
+    g->s = s;
+    g->nodes = nodes;
+    g->pattern = g_strdup(pattern);
+    g->items = g_ptr_array_new_with_free_func(g_object_unref);
+    g->started = g_get_monotonic_time();
+    g_list_store_remove_all(s->results);
+    g_clear_object(&s->cancel);
+    s->cancel = g_cancellable_new();
+    s->grepping = TRUE;
+    s->grep_total = (int)nodes->len;
+    g_atomic_int_set(&s->progress, 0);
+    search_set_busy(s, TRUE);
+    grep_progress(s);
+    s->progress_timer = g_timeout_add(200, grep_progress, s);
+    task = g_task_new(NULL, s->cancel, grep_done, g);
+    g_task_set_task_data(task, g, NULL);
+    g_task_run_in_thread(task, grep_thread);
+    g_object_unref(task);
 }
 
 static gboolean search_progress(gpointer data)
@@ -763,9 +894,11 @@ static void search_report(int count, gpointer data)
 static void search_scan_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancel)
 {
     Search *s = data;
+    FmScan *scan = fm_scan(s->scan_root, s->scan_hidden, SCAN_LIMIT, cancel, search_report, s);
     (void)src;
-    g_task_return_pointer(task, fm_scan(s->scan_root, s->scan_hidden, SCAN_LIMIT, cancel, search_report, s),
-                          (GDestroyNotify)fm_scan_free);
+    if (!g_cancellable_is_cancelled(cancel))
+        fm_scan_prepare_search(scan); /* trie, name table and suffix array, off the main thread */
+    g_task_return_pointer(task, scan, (GDestroyNotify)fm_scan_free);
 }
 
 static void search_scan_done(GObject *src, GAsyncResult *res, gpointer data)
@@ -830,7 +963,7 @@ static void search_clicked(Search *s)
     char *root = fm_normalize(gtk_editable_get_text(GTK_EDITABLE(s->root)));
     gboolean reuse = s->scan && s->scan_root && fm_same_path(root, s->scan_root) && s->scan_hidden == s->win->show_hidden;
     g_free(root);
-    if (s->scanning)
+    if (s->scanning || s->grepping)
         return;
     if (reuse)
         run_search(s); /* the folder is already in memory: instant */
@@ -840,7 +973,7 @@ static void search_clicked(Search *s)
 
 static void search_rescan(Search *s)
 {
-    if (!s->scanning)
+    if (!s->scanning && !s->grepping)
         start_scan(s, FALSE);
 }
 
@@ -854,6 +987,7 @@ static void search_clear(Search *s)
 {
     gtk_editable_set_text(GTK_EDITABLE(s->name), "");
     gtk_editable_set_text(GTK_EDITABLE(s->exts), "");
+    gtk_editable_set_text(GTK_EDITABLE(s->text), "");
     gtk_drop_down_set_selected(GTK_DROP_DOWN(s->match), 0);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(s->kind), 0);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(s->min_on), FALSE);
@@ -892,8 +1026,8 @@ static void search_destroyed(GtkWidget *w, Search *s)
     s->destroyed = TRUE;
     s->win->search_window = NULL;
     g_clear_handle_id(&s->progress_timer, g_source_remove);
-    if (s->scanning)
-        g_cancellable_cancel(s->cancel); /* search_scan_done frees s */
+    if (s->scanning || s->grepping)
+        g_cancellable_cancel(s->cancel); /* search_scan_done / grep_done frees s */
     else
         search_free(s);
 }
@@ -938,7 +1072,7 @@ void fm_search_open(FmWindow *win)
 
     if (win->search_window) {
         s = g_object_get_data(G_OBJECT(win->search_window), "search");
-        if (!s->scanning)
+        if (!s->scanning && !s->grepping)
             gtk_editable_set_text(GTK_EDITABLE(s->root), win->history->current);
         gtk_window_present(win->search_window);
         gtk_widget_grab_focus(s->name);
@@ -974,6 +1108,7 @@ void fm_search_open(FmWindow *win)
     gtk_entry_set_placeholder_text(GTK_ENTRY(s->name), "part of the name, like report");
     gtk_widget_set_hexpand(s->name, TRUE);
     s->match = gtk_drop_down_new_from_strings((const char *[]){"Contains", "Starts with", "Is exactly", NULL});
+    gtk_widget_set_name(s->name, "search-name");
     gtk_box_append(GTK_BOX(row), s->name);
     gtk_box_append(GTK_BOX(row), s->match);
     grid_row(GTK_GRID(grid), 1, "Name:", row);
@@ -987,15 +1122,22 @@ void fm_search_open(FmWindow *win)
     gtk_box_append(GTK_BOX(row), s->kind);
     grid_row(GTK_GRID(grid), 2, "Extensions:", row);
 
+    s->text = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(s->text), "words inside the files, like invoice  (empty = don't look inside)");
+    gtk_widget_set_tooltip_text(s->text, "Looks inside every file that matches the other filters. "
+                                         "Upper/lower case does not matter. Binary files are skipped.");
+    gtk_widget_set_name(s->text, "search-text");
+    grid_row(GTK_GRID(grid), 3, "Containing:", s->text);
+
     row = hbox(20);
     gtk_box_append(GTK_BOX(row), size_row(&s->min_on, &s->min_value, &s->min_unit, "At least"));
     gtk_box_append(GTK_BOX(row), size_row(&s->max_on, &s->max_value, &s->max_unit, "At most"));
-    grid_row(GTK_GRID(grid), 3, "Size:", row);
+    grid_row(GTK_GRID(grid), 4, "Size:", row);
 
     row = hbox(20);
     gtk_box_append(GTK_BOX(row), date_row(&s->after_on, &s->after, "After", 30));
     gtk_box_append(GTK_BOX(row), date_row(&s->before_on, &s->before, "Before", 0));
-    grid_row(GTK_GRID(grid), 4, "Modified:", row);
+    grid_row(GTK_GRID(grid), 5, "Modified:", row);
     gtk_box_append(GTK_BOX(content), grid);
 
     buttons = hbox(8);
@@ -1003,6 +1145,7 @@ void fm_search_open(FmWindow *win)
     s->stop_btn = button("\xE2\x9C\x8B Stop", "danger");
     s->rescan_btn = button("\xF0\x9F\x94\x84 Rescan folder", NULL);
     s->search_btn = button("\xF0\x9F\x94\x8D Search", "fancy");
+    gtk_widget_set_name(s->search_btn, "search-button");
     g_signal_connect_swapped(clear, "clicked", G_CALLBACK(search_clear), s);
     g_signal_connect_swapped(s->stop_btn, "clicked", G_CALLBACK(search_stop), s);
     g_signal_connect_swapped(s->rescan_btn, "clicked", G_CALLBACK(search_rescan), s);
@@ -1010,6 +1153,7 @@ void fm_search_open(FmWindow *win)
     /* Enter in any box searches */
     g_signal_connect_swapped(s->name, "activate", G_CALLBACK(search_clicked), s);
     g_signal_connect_swapped(s->exts, "activate", G_CALLBACK(search_clicked), s);
+    g_signal_connect_swapped(s->text, "activate", G_CALLBACK(search_clicked), s);
     g_signal_connect_swapped(s->root, "activate", G_CALLBACK(search_clicked), s);
     gtk_box_append(GTK_BOX(buttons), clear);
     gtk_box_append(GTK_BOX(buttons), spring());
@@ -1020,13 +1164,25 @@ void fm_search_open(FmWindow *win)
     search_set_busy(s, FALSE);
 
     s->status = label_left("Fill in any of the filters and press Search.", "muted");
+    gtk_widget_set_name(s->status, "search-status");
     gtk_box_append(GTK_BOX(content), s->status);
 
     view = new_column_view(G_LIST_MODEL(g_object_ref(s->results)));
-    add_column(view, "Name", node_name, FALSE, 0, 280, FALSE);
-    add_column(view, "Folder", node_folder, FALSE, 0, 360, TRUE);
+    add_column(view, "Name", node_name, FALSE, 0, 250, FALSE);
+    s->folder_col = fm_column("Folder", node_folder, FALSE, 0);
+    gtk_column_view_column_set_fixed_width(s->folder_col, 360);
+    gtk_column_view_column_set_expand(s->folder_col, TRUE);
+    gtk_column_view_column_set_resizable(s->folder_col, TRUE);
+    gtk_column_view_append_column(view, s->folder_col);
+    g_object_unref(s->folder_col);
     add_column(view, "Size", node_size, FALSE, 1, 90, FALSE);
     add_column(view, "Date modified", node_modified, FALSE, 0, 150, FALSE);
+    s->found_col = fm_column("Found text", note_text, FALSE, 0);
+    gtk_column_view_column_set_expand(s->found_col, TRUE);
+    gtk_column_view_column_set_resizable(s->found_col, TRUE);
+    gtk_column_view_column_set_visible(s->found_col, FALSE);
+    gtk_column_view_append_column(view, s->found_col);
+    g_object_unref(s->found_col); /* the view keeps it */
     g_signal_connect(view, "activate", G_CALLBACK(result_activated), win);
     gtk_box_append(GTK_BOX(content), scrolled(GTK_WIDGET(view)));
 
@@ -1537,6 +1693,376 @@ void fm_recycle_bin_open(FmWindow *win)
 
 /* ===== help ==================================================================================== */
 
+/* ===== compress result ====================================================================== */
+
+static char *byte_name(int b)
+{
+    switch (b) {
+    case ' ':
+        return g_strdup("space");
+    case '\n':
+        return g_strdup("new line");
+    case '\r':
+        return g_strdup("return");
+    case '\t':
+        return g_strdup("tab");
+    default:
+        return b > 32 && b < 127 ? g_strdup_printf("'%c'", b) : g_strdup_printf("0x%02X", b);
+    }
+}
+
+void fm_huffman_result_show(GtkWindow *parent, FmHuffStats *stats)
+{
+    GtkWindow *w;
+    GtkWidget *content, *view, *buttons, *close;
+    GString *table = g_string_new(NULL);
+    char *orig = fm_format_size(stats->original_size), *packed = fm_format_size(stats->packed_size), *text;
+    double change = stats->original_size
+                        ? 100.0 * (1.0 - (double)stats->packed_size / (double)stats->original_size)
+                        : 0.0;
+
+    text = g_strdup_printf("\xF0\x9F\x97\x9C\xEF\xB8\x8F Compressed %s", stats->name);
+    w = new_window(parent, text, 600, 600, FALSE);
+    g_free(text);
+    content = vbox(8, 14);
+
+    text = g_strdup_printf("%s  \xE2\x86\x92  %s", orig, packed);
+    gtk_box_append(GTK_BOX(content), label_left(text, "big-number"));
+    g_free(text);
+    if (change >= 0)
+        text = g_strdup_printf("%.1f %% smaller \xF0\x9F\x8E\x89", change);
+    else
+        text = g_strdup_printf("%.1f %% bigger \xF0\x9F\x98\x85  This file was already packed tight "
+                               "(photos, videos and zip files usually are).", -change);
+    gtk_box_append(GTK_BOX(content), label_left(text, change >= 0 ? "heading" : "error-text"));
+    g_free(text);
+    text = g_strdup_printf("Each byte now takes %.2f bits on average instead of 8. The file uses %d different byte values.\n"
+                           "How it works (Huffman coding): bytes that appear a lot get short codes, rare bytes get "
+                           "long ones. The codes come from a tree built by always joining the two rarest groups.",
+                           stats->bits_per_byte, stats->distinct);
+    gtk_box_append(GTK_BOX(content), label_left(text, "muted"));
+    g_free(text);
+
+    g_string_append_printf(table, "%-12s %14s   %s\n", "Byte", "Times", "Code");
+    for (guint i = 0; i < stats->codes->len; i++) {
+        FmHuffCode *c = g_ptr_array_index(stats->codes, i);
+        char *name = byte_name(c->byte);
+        g_string_append_printf(table, "%-12s %14" G_GUINT64_FORMAT "   %s\n", name, c->count, c->code);
+        g_free(name);
+    }
+    if (stats->codes->len == 0)
+        g_string_append(table, "(the file is empty)\n");
+    view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(view), 6);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), table->str, -1);
+    gtk_box_append(GTK_BOX(content), label_left("The code of every byte, most common first:", "heading"));
+    gtk_box_append(GTK_BOX(content), scrolled(view));
+
+    buttons = hbox(8);
+    close = button("OK", "fancy");
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(gtk_window_destroy), w);
+    gtk_box_append(GTK_BOX(buttons), spring());
+    gtk_box_append(GTK_BOX(buttons), close);
+    gtk_box_append(GTK_BOX(content), buttons);
+    gtk_window_set_child(w, content);
+    gtk_window_set_default_widget(w, close);
+    gtk_window_present(w);
+
+    g_string_free(table, TRUE);
+    g_free(orig);
+    g_free(packed);
+    fm_huff_stats_free(stats);
+}
+
+/* ===== compare two text files ================================================================ */
+
+typedef struct {
+    FmWindow *win;
+    GtkWindow *window;
+    GtkWidget *summary, *left, *right, *left_title, *right_title, *prev, *next, *swap;
+    char *a, *b;
+    GArray *change_rows; /* row where each block of changes starts */
+    int current;         /* index into change_rows, -1 = none yet */
+    GCancellable *cancel;
+    gboolean running, destroyed;
+    gint64 started;
+} Compare;
+
+static void compare_free(Compare *c)
+{
+    g_free(c->a);
+    g_free(c->b);
+    g_array_unref(c->change_rows);
+    g_object_unref(c->cancel);
+    g_free(c);
+}
+
+static void compare_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancel)
+{
+    Compare *c = data;
+    GError *err = NULL;
+    FmDiff *diff = fm_diff_files(c->a, c->b, cancel, &err);
+    (void)src;
+    if (diff)
+        g_task_return_pointer(task, diff, (GDestroyNotify)fm_diff_free);
+    else
+        g_task_return_error(task, err);
+}
+
+static void add_tags(GtkTextBuffer *buf)
+{
+    gtk_text_buffer_create_tag(buf, "removed", "paragraph-background", "#fde4e4", NULL);
+    gtk_text_buffer_create_tag(buf, "added", "paragraph-background", "#ddf3dd", NULL);
+    gtk_text_buffer_create_tag(buf, "blank", "paragraph-background", "#eef0f4", NULL);
+    gtk_text_buffer_create_tag(buf, "number", "foreground", "#9aa1b0", NULL);
+}
+
+/* One row: line number (or nothing) and the text, coloured by `tag`. */
+static void put_row(GtkTextBuffer *buf, gint32 number, const char *text, const char *tag)
+{
+    GtkTextIter end;
+    char *num = number >= 0 ? g_strdup_printf("%5d  ", number + 1) : g_strdup("       ");
+    gtk_text_buffer_get_end_iter(buf, &end);
+    gtk_text_buffer_insert_with_tags_by_name(buf, &end, num, -1, "number", tag, NULL);
+    gtk_text_buffer_get_end_iter(buf, &end);
+    gtk_text_buffer_insert_with_tags_by_name(buf, &end, text, -1, tag, NULL);
+    gtk_text_buffer_get_end_iter(buf, &end);
+    gtk_text_buffer_insert_with_tags_by_name(buf, &end, "\n", -1, tag, NULL);
+    g_free(num);
+}
+
+/* Fills both sides. A block of removed lines is shown next to the block of added
+ * lines that replaced it; the shorter side gets grey filler rows so both stay aligned. */
+static void compare_fill(Compare *c, FmDiff *d)
+{
+    GtkTextBuffer *lb = gtk_text_view_get_buffer(GTK_TEXT_VIEW(c->left));
+    GtkTextBuffer *rb = gtk_text_view_get_buffer(GTK_TEXT_VIEW(c->right));
+    guint i = 0;
+    int row = 0;
+
+    gtk_text_buffer_set_text(lb, "", -1);
+    gtk_text_buffer_set_text(rb, "", -1);
+    g_array_set_size(c->change_rows, 0);
+    c->current = -1;
+    while (i < d->lines->len) {
+        FmDiffLine l = g_array_index(d->lines, FmDiffLine, i);
+        if (l.kind == FM_DIFF_SAME) {
+            put_row(lb, l.a, d->a[l.a], NULL);
+            put_row(rb, l.b, d->b[l.b], NULL);
+            row++;
+            i++;
+            continue;
+        }
+        {
+            guint r0 = i, r1, a1;
+            while (i < d->lines->len && g_array_index(d->lines, FmDiffLine, i).kind == FM_DIFF_REMOVED)
+                i++;
+            r1 = i;
+            while (i < d->lines->len && g_array_index(d->lines, FmDiffLine, i).kind == FM_DIFF_ADDED)
+                i++;
+            a1 = i;
+            g_array_append_val(c->change_rows, row);
+            for (guint k = 0; k < MAX(r1 - r0, a1 - r1); k++, row++) {
+                if (r0 + k < r1) {
+                    FmDiffLine x = g_array_index(d->lines, FmDiffLine, r0 + k);
+                    put_row(lb, x.a, d->a[x.a], "removed");
+                } else {
+                    put_row(lb, -1, "", "blank");
+                }
+                if (r1 + k < a1) {
+                    FmDiffLine x = g_array_index(d->lines, FmDiffLine, r1 + k);
+                    put_row(rb, x.b, d->b[x.b], "added");
+                } else {
+                    put_row(rb, -1, "", "blank");
+                }
+            }
+        }
+    }
+    gtk_widget_set_sensitive(c->prev, c->change_rows->len > 0);
+    gtk_widget_set_sensitive(c->next, c->change_rows->len > 0);
+}
+
+static void compare_done(GObject *src, GAsyncResult *res, gpointer data)
+{
+    Compare *c = data;
+    GError *err = NULL;
+    FmDiff *d = g_task_propagate_pointer(G_TASK(res), &err);
+    double ms = (double)(g_get_monotonic_time() - c->started) / 1000.0;
+    char *text;
+    (void)src;
+
+    c->running = FALSE;
+    if (c->destroyed) {
+        fm_diff_free(d);
+        g_clear_error(&err);
+        compare_free(c);
+        return;
+    }
+    gtk_widget_set_sensitive(c->swap, TRUE);
+    if (d == NULL) {
+        gtk_label_set_text(GTK_LABEL(c->summary), err ? err->message : "Could not compare the files.");
+        gtk_widget_add_css_class(c->summary, "error-text");
+        g_clear_error(&err);
+        return;
+    }
+    compare_fill(c, d);
+    if (d->added == 0 && d->removed == 0)
+        text = g_strdup_printf("\xE2\x9C\x85 The files are the same (%d lines).", d->same);
+    else
+        text = g_strdup_printf("\xE2\x9E\x96 %d line(s) removed     \xE2\x9E\x95 %d added     = %d the same"
+                               "     (%u change(s), compared in %.0f ms)",
+                               d->removed, d->added, d->same, c->change_rows->len, ms);
+    gtk_label_set_text(GTK_LABEL(c->summary), text);
+    g_free(text);
+    fm_diff_free(d);
+}
+
+static void compare_start(Compare *c)
+{
+    GTask *task;
+    char *na = g_path_get_basename(c->a), *nb = g_path_get_basename(c->b), *t;
+    t = g_strdup_printf("\xF0\x9F\x93\x84 %s  (first)", na);
+    gtk_label_set_text(GTK_LABEL(c->left_title), t);
+    g_free(t);
+    t = g_strdup_printf("\xF0\x9F\x93\x84 %s  (second)", nb);
+    gtk_label_set_text(GTK_LABEL(c->right_title), t);
+    g_free(t);
+    t = g_strdup_printf("\xF0\x9F\x86\x9A Compare %s and %s", na, nb);
+    gtk_window_set_title(c->window, t);
+    g_free(t);
+    g_free(na);
+    g_free(nb);
+
+    gtk_label_set_text(GTK_LABEL(c->summary), "\xE2\x8F\xB3 Comparing...");
+    gtk_widget_remove_css_class(c->summary, "error-text");
+    gtk_widget_set_sensitive(c->swap, FALSE);
+    gtk_widget_set_sensitive(c->prev, FALSE);
+    gtk_widget_set_sensitive(c->next, FALSE);
+    c->running = TRUE;
+    c->started = g_get_monotonic_time();
+    task = g_task_new(NULL, c->cancel, compare_done, c);
+    g_task_set_task_data(task, c, NULL);
+    g_task_run_in_thread(task, compare_thread);
+    g_object_unref(task);
+}
+
+static void compare_swap(Compare *c)
+{
+    char *t = c->a;
+    if (c->running)
+        return;
+    c->a = c->b;
+    c->b = t;
+    compare_start(c);
+}
+
+/* Scrolls to the next (step 1) or previous (step -1) block of changes. */
+static void compare_jump(Compare *c, int step)
+{
+    GtkTextIter it;
+    int n = (int)c->change_rows->len;
+    if (n == 0)
+        return;
+    c->current = c->current < 0 ? (step > 0 ? 0 : n - 1) : (c->current + step + n) % n;
+    gtk_text_buffer_get_iter_at_line(gtk_text_view_get_buffer(GTK_TEXT_VIEW(c->left)), &it,
+                                     g_array_index(c->change_rows, int, c->current));
+    gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(c->left), &it, 0.0, TRUE, 0.0, 0.3);
+}
+
+static void compare_next(Compare *c)
+{
+    compare_jump(c, 1);
+}
+
+static void compare_prev(Compare *c)
+{
+    compare_jump(c, -1);
+}
+
+static void compare_destroyed(GtkWidget *w, Compare *c)
+{
+    (void)w;
+    c->destroyed = TRUE;
+    if (c->running)
+        g_cancellable_cancel(c->cancel); /* compare_done frees c */
+    else
+        compare_free(c);
+}
+
+static GtkWidget *diff_view(void)
+{
+    GtkWidget *v = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(v), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(v), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(v), TRUE);
+    gtk_widget_set_hexpand(v, TRUE);
+    add_tags(gtk_text_view_get_buffer(GTK_TEXT_VIEW(v)));
+    return v;
+}
+
+void fm_compare_open(FmWindow *win, const char *path_a, const char *path_b)
+{
+    Compare *c = g_new0(Compare, 1);
+    GtkWidget *content, *titles, *sides, *buttons, *close;
+
+    c->win = win;
+    c->a = g_strdup(path_a);
+    c->b = g_strdup(path_b);
+    c->change_rows = g_array_new(FALSE, FALSE, sizeof(int));
+    c->current = -1;
+    c->cancel = g_cancellable_new();
+    c->window = new_window(NULL, "Compare", 1100, 700, FALSE);
+    gtk_window_set_application(c->window, win->app);
+    g_object_set_data(G_OBJECT(c->window), "compare", c);
+    g_signal_connect(c->window, "destroy", G_CALLBACK(compare_destroyed), c);
+
+    content = vbox(8, 12);
+    c->summary = label_left("", "heading");
+    gtk_widget_set_name(c->summary, "compare-summary");
+    gtk_box_append(GTK_BOX(content), c->summary);
+
+    titles = hbox(8);
+    gtk_box_set_homogeneous(GTK_BOX(titles), TRUE);
+    c->left_title = label_left("", "muted");
+    c->right_title = label_left("", "muted");
+    gtk_box_append(GTK_BOX(titles), c->left_title);
+    gtk_box_append(GTK_BOX(titles), c->right_title);
+    gtk_box_append(GTK_BOX(content), titles);
+
+    /* both sides in one scrolled box, so they always scroll together */
+    sides = hbox(2);
+    gtk_box_set_homogeneous(GTK_BOX(sides), TRUE);
+    c->left = diff_view();
+    c->right = diff_view();
+    gtk_box_append(GTK_BOX(sides), c->left);
+    gtk_box_append(GTK_BOX(sides), c->right);
+    gtk_box_append(GTK_BOX(content), scrolled(sides));
+
+    buttons = hbox(8);
+    c->prev = button("\xE2\xAC\x86 Previous change", NULL);
+    c->next = button("\xE2\xAC\x87 Next change", NULL);
+    c->swap = button("\xE2\x87\x84 Swap sides", NULL);
+    close = button("Close", "fancy");
+    g_signal_connect_swapped(c->prev, "clicked", G_CALLBACK(compare_prev), c);
+    g_signal_connect_swapped(c->next, "clicked", G_CALLBACK(compare_next), c);
+    g_signal_connect_swapped(c->swap, "clicked", G_CALLBACK(compare_swap), c);
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(gtk_window_destroy), c->window);
+    gtk_box_append(GTK_BOX(buttons), label_left("\xF0\x9F\x9F\xA5 only in the first file    "
+                                                "\xF0\x9F\x9F\xA9 only in the second file", "muted"));
+    gtk_box_append(GTK_BOX(buttons), spring());
+    gtk_box_append(GTK_BOX(buttons), c->prev);
+    gtk_box_append(GTK_BOX(buttons), c->next);
+    gtk_box_append(GTK_BOX(buttons), c->swap);
+    gtk_box_append(GTK_BOX(buttons), close);
+    gtk_box_append(GTK_BOX(content), buttons);
+
+    gtk_window_set_child(c->window, content);
+    gtk_window_present(c->window);
+    compare_start(c);
+}
+
 void fm_shortcuts_show(GtkWindow *parent)
 {
     fm_alert(parent, "\xE2\x8C\xA8\xEF\xB8\x8F Keyboard shortcuts",
@@ -1554,6 +2080,7 @@ void fm_shortcuts_show(GtkWindow *parent)
              "Search\t\t\tCtrl+F\n"
              "Tree view (folder sizes)\tCtrl+T\n"
              "Recycle Bin\t\tCtrl+B\n"
+             "Compare two files\tCtrl+D\n"
              "Show hidden files\tCtrl+H\n"
              "Address bar / Filter\tCtrl+L / Ctrl+E\n"
              "Save (in the editor)\tCtrl+S\n"

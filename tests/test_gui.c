@@ -12,6 +12,8 @@
 #include "../src/window.h"
 
 static int failures = 0;
+static GtkWidget *named(GtkWidget *root, const char *name);
+static gboolean wait_label(GtkWidget *label, const char *word);
 static int problems_logged = 0;
 static char *config; /* temporary settings / data folders for the run */
 static char *data;
@@ -150,6 +152,42 @@ static void shot(GtkWindow *w, const char *name)
     g_object_unref(paintable);
 }
 
+/* The widget called `name` (gtk_widget_set_name) inside root, or NULL. */
+static GtkWidget *named(GtkWidget *root, const char *name)
+{
+    if (root == NULL)
+        return NULL;
+    if (g_strcmp0(gtk_widget_get_name(root), name) == 0)
+        return root;
+    for (GtkWidget *c = gtk_widget_get_first_child(root); c; c = gtk_widget_get_next_sibling(c)) {
+        GtkWidget *hit = named(c, name);
+        if (hit)
+            return hit;
+    }
+    return NULL;
+}
+
+/* Waits (up to 10 s) until a label's text contains `word`. */
+static gboolean wait_label(GtkWidget *label, const char *word)
+{
+    gint64 end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (label && g_get_monotonic_time() < end) {
+        if (strstr(gtk_label_get_text(GTK_LABEL(label)), word))
+            return TRUE;
+        spin(30);
+    }
+    return FALSE;
+}
+
+/* Types into the Search window and presses Search. */
+static void search_for(FmWindow *win, const char *name, const char *text)
+{
+    GtkWidget *sw = GTK_WIDGET(win->search_window);
+    gtk_editable_set_text(GTK_EDITABLE(named(sw, "search-name")), name);
+    gtk_editable_set_text(GTK_EDITABLE(named(sw, "search-text")), text);
+    g_signal_emit_by_name(named(sw, "search-button"), "clicked");
+}
+
 /* Fills a folder with a few believable files and takes the screenshots. */
 static void take_screenshots(FmWindow *win, const char *tmp)
 {
@@ -183,6 +221,7 @@ static void take_screenshots(FmWindow *win, const char *tmp)
     path = g_build_filename(demo, "notes.txt", NULL);
     fm_window_show_path(win, path);
     g_free(path);
+    gtk_label_set_text(win->busy_label, ""); /* no leftover message from the tests in the picture */
     shot(win->window, "main-window");
 
     act(win, "search");
@@ -204,6 +243,47 @@ static void take_screenshots(FmWindow *win, const char *tmp)
     shot(find_window("Properties"), "properties");
     close_others(win);
     g_free(path);
+
+    /* the three algorithm features */
+    {
+        static const char *old_text =
+            "Shopping list\n- milk\n- bread\n- eggs\n- apples\n\nMeeting notes\n"
+            "Talk to the bank about the invoice\nCall the plumber on Monday\nBook train tickets\n"
+            "Pay the electricity bill\nReturn library books\n";
+        static const char *new_text =
+            "Shopping list\n- milk\n- brown bread\n- eggs\n- bananas\n- apples\n\nMeeting notes\n"
+            "Talk to the bank about the invoice\nCall the plumber on Tuesday\n"
+            "Pay the electricity bill\nReturn library books\nWater the plants\n";
+        char *a = g_build_filename(demo, "notes.txt", NULL), *b = g_build_filename(demo, "notes-new.txt", NULL);
+        GString *big = g_string_new(NULL);
+        for (int i = 0; i < 300; i++)
+            g_string_append(big, new_text);
+        g_file_set_contents(a, old_text, -1, NULL);
+        g_file_set_contents(b, new_text, -1, NULL);
+        fm_compare_open(win, a, b);
+        wait_label(named(GTK_WIDGET(find_window("Compare")), "compare-summary"), "removed");
+        shot(find_window("Compare"), "compare");
+        close_others(win);
+
+        path = g_build_filename(demo, "todo.txt", NULL);
+        g_file_set_contents(path, big->str, (gssize)big->len, NULL);
+        fm_window_navigate(win, demo, FALSE, NULL);
+        fm_window_show_path(win, path);
+        act(win, "compress");
+        wait_idle(win);
+        shot(find_window("Compressed"), "compress");
+        close_others(win);
+        g_free(path);
+
+        act(win, "search");
+        search_for(win, "", "invoice");
+        wait_label(named(GTK_WIDGET(win->search_window), "search-status"), "Found");
+        shot(GTK_WINDOW(win->search_window), "search-text");
+        gtk_window_destroy(win->search_window);
+        g_string_free(big, TRUE);
+        g_free(a);
+        g_free(b);
+    }
     g_free(demo);
 }
 
@@ -375,6 +455,73 @@ static void run_tests(GtkApplication *app, gpointer user_data)
     act(win, "recycle-bin");
     CHECK(find_window("Recycle Bin") != NULL);
     close_others(win);
+
+    g_print("compress and extract\n");
+    {
+        char *packed = g_build_filename(work, "a.txt.huf", NULL), *back = g_build_filename(work, "a (2).txt", NULL);
+        char *text = NULL;
+        fm_window_show_path(win, a_txt);
+        CHECK(g_action_group_get_action_enabled(G_ACTION_GROUP(win->window), "compress"));
+        CHECK(!g_action_group_get_action_enabled(G_ACTION_GROUP(win->window), "extract"));
+        act(win, "compress");
+        CHECK(wait_idle(win));
+        CHECK(exists_in(work, "a.txt.huf"));
+        CHECK(find_window("Compressed a.txt") != NULL); /* the result window with the code table */
+        close_others(win);
+        fm_window_show_path(win, packed);
+        CHECK(g_action_group_get_action_enabled(G_ACTION_GROUP(win->window), "extract"));
+        act(win, "extract");
+        CHECK(wait_idle(win));
+        CHECK(g_file_get_contents(back, &text, NULL, NULL) && g_strcmp0(text, "hello") == 0);
+        act(win, "undo"); /* the extracted copy goes to the bin */
+        CHECK(wait_idle(win));
+        CHECK(!exists_in(work, "a (2).txt"));
+        act(win, "undo"); /* and the .huf file */
+        CHECK(wait_idle(win));
+        CHECK(!exists_in(work, "a.txt.huf"));
+        fm_window_show_path(win, sub);
+        CHECK(!g_action_group_get_action_enabled(G_ACTION_GROUP(win->window), "compress")); /* not for folders */
+        g_free(text);
+        g_free(packed);
+        g_free(back);
+    }
+
+    g_print("compare\n");
+    {
+        char *one = g_build_filename(tmp, "one.txt", NULL), *two = g_build_filename(tmp, "two.txt", NULL);
+        GtkWindow *cw;
+        g_file_set_contents(one, "alpha\nbeta\ngamma\n", -1, NULL);
+        g_file_set_contents(two, "alpha\ngamma\ndelta\n", -1, NULL);
+        fm_compare_open(win, one, two);
+        cw = find_window("Compare one.txt and two.txt");
+        CHECK(cw != NULL);
+        CHECK(wait_label(named(GTK_WIDGET(cw), "compare-summary"), "1 line(s) removed"));
+        CHECK(strstr(gtk_label_get_text(GTK_LABEL(named(GTK_WIDGET(cw), "compare-summary"))), "1 added") != NULL);
+        close_others(win);
+        fm_compare_open(win, one, one);
+        CHECK(wait_label(named(GTK_WIDGET(find_window("Compare")), "compare-summary"), "the same"));
+        close_others(win);
+        fm_compare_open(win, one, two); /* closing while it still compares must not crash */
+        close_others(win);
+        spin(200);
+        fm_window_show_path(win, a_txt);
+        CHECK(g_action_group_get_action_enabled(G_ACTION_GROUP(win->window), "compare"));
+        fm_window_show_path(win, sub);
+        CHECK(!g_action_group_get_action_enabled(G_ACTION_GROUP(win->window), "compare"));
+        g_free(one);
+        g_free(two);
+    }
+
+    g_print("search names and text inside files\n");
+    act(win, "search");
+    search_for(win, "inner", "");
+    CHECK(wait_label(named(GTK_WIDGET(win->search_window), "search-status"), "Found 1 item(s)"));
+    search_for(win, "", "INSIDE"); /* sub/inner.txt says "inside"; case does not matter */
+    CHECK(wait_label(named(GTK_WIDGET(win->search_window), "search-status"), "Found the text in 1 file(s)"));
+    search_for(win, "", "no such words anywhere");
+    CHECK(wait_label(named(GTK_WIDGET(win->search_window), "search-status"), "No file contains"));
+    gtk_window_destroy(win->search_window);
+    spin(100);
 
     g_print("hidden files\n");
     g_action_group_change_action_state(G_ACTION_GROUP(win->window), "toggle-hidden", g_variant_new_boolean(TRUE));

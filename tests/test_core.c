@@ -6,8 +6,11 @@
 #include "../src/ds.h"
 #include "../src/fsops.h"
 #include "../src/history.h"
+#include "../src/huffman.h"
 #include "../src/recyclebin.h"
 #include "../src/scan.h"
+#include "../src/strsearch.h"
+#include "../src/textdiff.h"
 #include "../src/util.h"
 
 /* Every test gets a fresh temp folder with a "work" folder and its own recycle bin. */
@@ -514,6 +517,332 @@ static void test_parse_extensions(void)
     g_assert_null(fm_parse_extensions("  "));
 }
 
+/* ----- string search ------------------------------------------------------------ */
+
+static const guint8 *sort_text; /* for the simple suffix sort below */
+
+static int cmp_suffix(gconstpointer a, gconstpointer b)
+{
+    return strcmp((const char *)sort_text + *(const gint32 *)a, (const char *)sort_text + *(const gint32 *)b);
+}
+
+/* Random text from a tiny alphabet (lots of repeats = the hard cases), ending in 0. */
+static guint8 *random_text(GRand *r, gint32 n, const char *alphabet)
+{
+    guint8 *t = g_malloc(n);
+    gint32 k = (gint32)strlen(alphabet);
+    for (gint32 i = 0; i < n - 1; i++)
+        t[i] = (guint8)alphabet[g_rand_int_range(r, 0, k)];
+    t[n - 1] = 0;
+    return t;
+}
+
+static void test_suffix_array_matches_sorting(void)
+{
+    GRand *r = g_rand_new_with_seed(7);
+    for (int round = 0; round < 300; round++) {
+        gint32 n = g_rand_int_range(r, 1, 400);
+        guint8 *text = random_text(r, n, round % 2 ? "ab" : "abc\x01");
+        gint32 *sa = fm_suffix_array(text, n), *expect = g_new(gint32, n);
+        for (gint32 i = 0; i < n; i++)
+            expect[i] = i;
+        sort_text = text;
+        qsort(expect, (gsize)n, sizeof(gint32), (int (*)(const void *, const void *))cmp_suffix);
+        g_assert_cmpmem(sa, sizeof(gint32) * (gsize)n, expect, sizeof(gint32) * (gsize)n);
+        g_free(sa);
+        g_free(expect);
+        g_free(text);
+    }
+    g_rand_free(r);
+}
+
+static void test_suffix_range_counts(void)
+{
+    GRand *r = g_rand_new_with_seed(11);
+    for (int round = 0; round < 200; round++) {
+        gint32 n = g_rand_int_range(r, 2, 500), lo, hi, expect = 0;
+        guint8 *text = random_text(r, n, "abc");
+        gint32 *sa = fm_suffix_array(text, n);
+        char pattern[5];
+        int m = g_rand_int_range(r, 1, 5);
+        for (int i = 0; i < m; i++)
+            pattern[i] = "abc"[g_rand_int_range(r, 0, 3)];
+        pattern[m] = '\0';
+        for (gint32 i = 0; i + m < n; i++)
+            expect += memcmp(text + i, pattern, (gsize)m) == 0;
+        g_assert_cmpint(fm_suffix_range(text, sa, n, pattern, &lo, &hi), ==, expect);
+        for (gint32 k = lo; k < hi; k++)
+            g_assert_true(memcmp(text + sa[k], pattern, (gsize)m) == 0);
+        g_free(sa);
+        g_free(text);
+    }
+    g_rand_free(r);
+}
+
+static gssize naive_find(const char *y, gsize n, const char *x, gsize from, gboolean fold)
+{
+    gsize m = strlen(x);
+    for (gsize j = from; j + m <= n; j++) {
+        gsize i = 0;
+        while (i < m && (fold ? g_ascii_tolower(y[j + i]) == g_ascii_tolower(x[i]) : y[j + i] == x[i]))
+            i++;
+        if (i == m)
+            return (gssize)j;
+    }
+    return -1;
+}
+
+static void test_two_way_matches_naive(void)
+{
+    GRand *r = g_rand_new_with_seed(3);
+    const char *alphabets[] = {"ab", "aAbB", "abcdefgh xyz", "aaaab"};
+    for (int round = 0; round < 3000; round++) {
+        const char *alpha = alphabets[round % 4];
+        gsize n = (gsize)g_rand_int_range(r, 0, 300), m = (gsize)g_rand_int_range(r, 1, 12);
+        char *y = (char *)random_text(r, (gint32)n + 1, alpha), *x = g_malloc(m + 1);
+        gboolean fold = round % 3 == 0;
+        FmFinder *f;
+        /* half the time the pattern is cut out of the text, so there is a match */
+        if (n >= m && round % 2) {
+            memcpy(x, y + g_rand_int_range(r, 0, (gint32)(n - m + 1)), m);
+        } else {
+            for (gsize i = 0; i < m; i++)
+                x[i] = alpha[g_rand_int_range(r, 0, (gint32)strlen(alpha))];
+        }
+        x[m] = '\0';
+        f = fm_finder_new(x, fold);
+        for (gsize from = 0; from <= n; from += 1 + n / 7)
+            g_assert_cmpint(fm_finder_find(f, (const guint8 *)y, n, from), ==, naive_find(y, n, x, from, fold));
+        fm_finder_free(f);
+        g_free(x);
+        g_free(y);
+    }
+    g_rand_free(r);
+}
+
+static void test_find_text_in_file(Fixture *f, gconstpointer d)
+{
+    char *a = g_build_filename(f->work, "notes.txt", NULL), *bin = g_build_filename(f->work, "data.bin", NULL);
+    FmFinder *finder = fm_finder_new("Invoice", TRUE);
+    FmTextHit hit;
+    (void)d;
+    g_file_set_contents(a, "first line\nsecond line\n  the INVOICE number 42  \nand another invoice\n", -1, NULL);
+    g_file_set_contents(bin, "invoice\0\1\2", 10, NULL);
+    g_assert_true(fm_file_find_text(finder, a, &hit, NULL));
+    g_assert_cmpint(hit.line, ==, 3);
+    g_assert_cmpstr(hit.preview, ==, "the INVOICE number 42");
+    g_assert_cmpint(hit.count, ==, 2);
+    g_free(hit.preview);
+    g_assert_false(fm_file_find_text(finder, bin, &hit, NULL)); /* binary files are skipped */
+    fm_finder_free(finder);
+    g_free(a);
+    g_free(bin);
+}
+
+static void test_contains_uses_index_correctly(Fixture *f, gconstpointer d)
+{
+    GRand *r = g_rand_new_with_seed(5);
+    FmScan *scan;
+    (void)d;
+    for (int i = 0; i < 150; i++) {
+        char name[16], *p;
+        int len = g_rand_int_range(r, 1, 9);
+        for (int k = 0; k < len; k++)
+            name[k] = "abAB-"[g_rand_int_range(r, 0, 5)];
+        g_snprintf(name + len, sizeof name - (gsize)len, "%d", i); /* unique */
+        p = g_build_filename(f->work, name, NULL);
+        g_file_set_contents(p, "x", -1, NULL);
+        g_free(p);
+    }
+    scan = fm_scan(f->work, TRUE, 0, NULL, NULL, NULL);
+    for (int round = 0; round < 200; round++) {
+        char needle[4];
+        int m = g_rand_int_range(r, 1, 4);
+        FmCriteria c = {0};
+        GPtrArray *got;
+        guint expect = 0;
+        for (int k = 0; k < m; k++)
+            needle[k] = "abAB-1"[g_rand_int_range(r, 0, 6)];
+        needle[m] = '\0';
+        for (guint i = 0; i < scan->all->len; i++) {
+            FmDirNode *n = g_ptr_array_index(scan->all, i);
+            char *hay = g_utf8_casefold(n->name, -1), *nd = g_utf8_casefold(needle, -1);
+            expect += strstr(hay, nd) != NULL;
+            g_free(hay);
+            g_free(nd);
+        }
+        c.name = needle;
+        c.match = FM_MATCH_CONTAINS;
+        c.min_size = c.max_size = -1;
+        got = fm_scan_search(scan, &c);
+        g_assert_cmpuint(got->len, ==, expect);
+        g_ptr_array_unref(got);
+    }
+    fm_scan_free(scan);
+    g_rand_free(r);
+}
+
+/* ----- Huffman --------------------------------------------------------------------- */
+
+static void roundtrip(Fixture *f, const char *name, const char *data, gsize len)
+{
+    char *src = g_build_filename(f->work, name, NULL), *packed = g_strconcat(src, ".huf", NULL);
+    char *back = g_strconcat(src, ".back", NULL), *got;
+    gsize got_len;
+    FmHuffStats *stats = NULL;
+    GError *err = NULL;
+
+    g_file_set_contents(src, data, (gssize)len, NULL);
+    g_assert_true(fm_huffman_compress_file(src, packed, &stats, NULL, &err));
+    g_assert_no_error(err);
+    g_assert_cmpint(stats->original_size, ==, (gint64)len);
+    g_assert_true(fm_huffman_extract_file(packed, back, NULL, &err));
+    g_assert_no_error(err);
+    g_assert_true(g_file_get_contents(back, &got, &got_len, NULL));
+    g_assert_cmpmem(got, got_len, data, len);
+    g_free(got);
+    fm_huff_stats_free(stats);
+    g_free(src);
+    g_free(packed);
+    g_free(back);
+}
+
+static void test_huffman_roundtrip(Fixture *f, gconstpointer d)
+{
+    GRand *r = g_rand_new_with_seed(1);
+    GString *text = g_string_new(NULL);
+    char *random = g_malloc(300000);
+    (void)d;
+    roundtrip(f, "empty.txt", "", 0);
+    roundtrip(f, "one.txt", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 29);
+    roundtrip(f, "two.txt", "ab", 2);
+    for (int i = 0; i < 300000; i++)
+        random[i] = (char)g_rand_int_range(r, 0, 256);
+    roundtrip(f, "random.bin", random, 300000);
+    /* skewed counts give very long codes */
+    for (int k = 0; k < 20; k++)
+        for (int i = 0; i < (1 << (k / 2)); i++)
+            g_string_append_c(text, (char)('a' + k));
+    roundtrip(f, "skewed.txt", text->str, text->len);
+    g_string_free(text, TRUE);
+    g_free(random);
+    g_rand_free(r);
+}
+
+static void test_huffman_shrinks_text(Fixture *f, gconstpointer d)
+{
+    char *src = g_build_filename(f->work, "story.txt", NULL), *packed, *back;
+    GString *text = g_string_new(NULL);
+    FmHuffStats *stats = NULL;
+    (void)d;
+    for (int i = 0; i < 2000; i++)
+        g_string_append(text, "the quick brown fox jumps over the lazy dog. ");
+    g_file_set_contents(src, text->str, (gssize)text->len, NULL);
+    packed = fm_huffman_compress(src, &stats, NULL, NULL);
+    g_assert_nonnull(packed);
+    g_assert_true(g_str_has_suffix(packed, "story.txt.huf"));
+    g_assert_cmpint(stats->packed_size, <, stats->original_size * 6 / 10);
+    g_assert_cmpfloat(stats->bits_per_byte, <, 5.0);
+    g_assert_cmpstr(((FmHuffCode *)g_ptr_array_index(stats->codes, 0))->code, !=, NULL);
+    /* the original is still there, so Extract picks a new name */
+    back = fm_huffman_extract(packed, NULL, NULL);
+    g_assert_true(g_str_has_suffix(back, "story (2).txt"));
+    fm_huff_stats_free(stats);
+    g_string_free(text, TRUE);
+    g_free(src);
+    g_free(packed);
+    g_free(back);
+}
+
+static void test_huffman_rejects_bad_files(Fixture *f, gconstpointer d)
+{
+    char *plain = g_build_filename(f->work, "plain.txt", NULL), *packed = g_build_filename(f->work, "x.huf", NULL);
+    char *out = g_build_filename(f->work, "out", NULL), *data;
+    gsize len;
+    GError *err = NULL;
+    (void)d;
+    g_file_set_contents(plain, "hello there, general kenobi", -1, NULL);
+    g_assert_false(fm_huffman_extract_file(plain, out, NULL, &err));
+    g_assert_nonnull(strstr(err->message, "not a file made with Compress"));
+    g_clear_error(&err);
+    g_assert_true(fm_huffman_compress_file(plain, packed, NULL, NULL, NULL));
+    g_file_get_contents(packed, &data, &len, NULL);
+    g_file_set_contents(packed, data, (gssize)len - 3, NULL); /* cut off the end */
+    g_assert_false(fm_huffman_extract_file(packed, out, NULL, &err));
+    g_assert_nonnull(strstr(err->message, "damaged"));
+    g_assert_false(g_file_test(out, G_FILE_TEST_EXISTS)); /* no half file left */
+    g_clear_error(&err);
+    g_free(data);
+    g_free(plain);
+    g_free(packed);
+    g_free(out);
+}
+
+/* ----- text compare --------------------------------------------------------------------- */
+
+static void test_diff_known(void)
+{
+    char *a[] = {"a", "b", "c", "d", NULL}, *b[] = {"a", "c", "d", "e", NULL};
+    const FmDiffKind want[] = {FM_DIFF_SAME, FM_DIFF_REMOVED, FM_DIFF_SAME, FM_DIFF_SAME, FM_DIFF_ADDED};
+    GArray *d = fm_diff_lines(a, 4, b, 4, NULL, NULL);
+    g_assert_cmpuint(d->len, ==, 5);
+    for (guint i = 0; i < d->len; i++)
+        g_assert_cmpint(g_array_index(d, FmDiffLine, i).kind, ==, want[i]);
+    g_array_unref(d);
+}
+
+static void test_diff_is_a_longest_common_subsequence(void)
+{
+    GRand *r = g_rand_new_with_seed(9);
+    const char *words[] = {"apple", "pear", "fig", "kiwi"};
+    for (int round = 0; round < 400; round++) {
+        gint32 n = g_rand_int_range(r, 0, 40), m = g_rand_int_range(r, 0, 40), same = 0, ia = 0, ib = 0;
+        char **a = g_new0(char *, n + 1), **b = g_new0(char *, m + 1);
+        GArray *d;
+        for (gint32 i = 0; i < n; i++)
+            a[i] = g_strdup(words[g_rand_int_range(r, 0, 4)]);
+        for (gint32 i = 0; i < m; i++)
+            b[i] = g_strdup(words[g_rand_int_range(r, 0, 4)]);
+        d = fm_diff_lines(a, n, b, m, NULL, NULL);
+        /* every line of both files appears once, in order, and "same" lines really are equal */
+        for (guint i = 0; i < d->len; i++) {
+            FmDiffLine l = g_array_index(d, FmDiffLine, i);
+            if (l.kind != FM_DIFF_ADDED)
+                g_assert_cmpint(l.a, ==, ia++);
+            if (l.kind != FM_DIFF_REMOVED)
+                g_assert_cmpint(l.b, ==, ib++);
+            if (l.kind == FM_DIFF_SAME) {
+                g_assert_cmpstr(a[l.a], ==, b[l.b]);
+                same++;
+            }
+        }
+        g_assert_cmpint(ia, ==, n);
+        g_assert_cmpint(ib, ==, m);
+        g_assert_cmpint(same, ==, fm_lcs_length_simple(a, n, b, m)); /* and it is the longest */
+        g_array_unref(d);
+        g_strfreev(a);
+        g_strfreev(b);
+    }
+    g_rand_free(r);
+}
+
+static void test_diff_files(Fixture *f, gconstpointer d)
+{
+    char *a = g_build_filename(f->work, "a.txt", NULL), *b = g_build_filename(f->work, "b.txt", NULL);
+    FmDiff *diff;
+    (void)d;
+    g_file_set_contents(a, "one\r\ntwo\r\nthree\r\n", -1, NULL);
+    g_file_set_contents(b, "one\nthree\nfour\n", -1, NULL);
+    diff = fm_diff_files(a, b, NULL, NULL);
+    g_assert_cmpint(diff->na, ==, 3);
+    g_assert_cmpint(diff->same, ==, 2);
+    g_assert_cmpint(diff->removed, ==, 1);
+    g_assert_cmpint(diff->added, ==, 1);
+    fm_diff_free(diff);
+    g_free(a);
+    g_free(b);
+}
+
 #define FIX(name, fn) g_test_add(name, Fixture, NULL, setup, fn, teardown)
 
 int main(int argc, char **argv)
@@ -547,5 +876,16 @@ int main(int argc, char **argv)
     FIX("/scan/search-modes", test_search_modes);
     FIX("/scan/largest-and-types", test_largest_and_types);
     FIX("/scan/limit", test_scan_limit);
+    g_test_add_func("/strsearch/suffix-array-matches-sorting", test_suffix_array_matches_sorting);
+    g_test_add_func("/strsearch/suffix-range-counts", test_suffix_range_counts);
+    g_test_add_func("/strsearch/two-way-matches-naive", test_two_way_matches_naive);
+    FIX("/strsearch/find-text-in-file", test_find_text_in_file);
+    FIX("/scan/contains-uses-index-correctly", test_contains_uses_index_correctly);
+    FIX("/huffman/roundtrip", test_huffman_roundtrip);
+    FIX("/huffman/shrinks-text", test_huffman_shrinks_text);
+    FIX("/huffman/rejects-bad-files", test_huffman_rejects_bad_files);
+    g_test_add_func("/diff/known", test_diff_known);
+    g_test_add_func("/diff/is-a-longest-common-subsequence", test_diff_is_a_longest_common_subsequence);
+    FIX("/diff/files", test_diff_files);
     return g_test_run();
 }

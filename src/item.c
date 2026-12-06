@@ -10,6 +10,7 @@ static void fm_item_finalize(GObject *object)
     FmItem *self = FM_ITEM(object);
     fm_file_info_free(self->info);
     fm_bin_entry_free(self->entry);
+    g_free(self->note);
     G_OBJECT_CLASS(fm_item_parent_class)->finalize(object);
 }
 

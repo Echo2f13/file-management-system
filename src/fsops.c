@@ -419,6 +419,17 @@ static GPtrArray *strv_array(void)
     return g_ptr_array_new_with_free_func(g_free);
 }
 
+void fm_ops_record_created(FmOps *ops, GPtrArray *paths, const char *description)
+{
+    GPtrArray *copy;
+    if (paths == NULL || paths->len == 0)
+        return;
+    copy = strv_array();
+    for (guint i = 0; i < paths->len; i++)
+        g_ptr_array_add(copy, g_strdup(g_ptr_array_index(paths, i)));
+    record(ops, UNDO_CREATE, g_strdup(description), copy, NULL);
+}
+
 FmOps *fm_ops_new(FmRecycleBin *bin)
 {
     FmOps *ops = g_new0(FmOps, 1);

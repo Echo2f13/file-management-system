@@ -12,7 +12,8 @@ GTK_LIBS   := $(shell pkg-config --libs gtk4)
 GIO_CFLAGS := $(shell pkg-config --cflags gio-2.0)
 GIO_LIBS   := $(shell pkg-config --libs gio-2.0)
 
-CORE := src/util.c src/ds.c src/fsops.c src/recyclebin.c src/scan.c src/history.c
+CORE := src/util.c src/ds.c src/fsops.c src/recyclebin.c src/scan.c src/history.c \
+        src/strsearch.c src/huffman.c src/textdiff.c
 UI   := src/window.c src/dialogs.c src/item.c src/theme.c
 HEADERS := $(wildcard src/*.h)
 

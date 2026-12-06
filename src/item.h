@@ -19,6 +19,7 @@ struct _FmItem {
     FmDirNode *node;   /* search results, tree view (owned by an FmScan) */
     FmBinEntry *entry; /* recycle bin (owned) */
     FmTypeTotal *type; /* space by type (owned by its array) */
+    char *note;        /* extra text for a row, e.g. where Search found the words (owned) */
 };
 
 FmItem *fm_item_new_info(FmFileInfo *info); /* takes ownership */

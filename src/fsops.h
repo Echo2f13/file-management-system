@@ -63,6 +63,8 @@ gboolean fm_write_text(const char *path, const char *text, GError **error);
 gboolean fm_set_attributes(const char *path, gboolean readonly, gboolean hidden, GError **error);
 
 /* Undo */
+/* Remembers files made by something else (Compress / Extract), so Undo sends them to the bin. */
+void fm_ops_record_created(FmOps *ops, GPtrArray *paths, const char *description);
 gboolean fm_can_undo(FmOps *ops);
 const char *fm_undo_description(FmOps *ops); /* NULL if nothing to undo */
 char *fm_undo(FmOps *ops, GError **error);   /* returns the description of what was undone */

@@ -256,6 +256,18 @@ void fm_window_update_state(FmWindow *win)
     enable(win, "edit", one_file);
     enable(win, "open-default", one);
     enable(win, "tree-view-selected", one_dir);
+    {
+        /* Compress: files only. Extract: only .huf files. Compare: one or two files. */
+        gboolean all_files = any, all_packed = any;
+        for (guint i = 0; i < sel->len; i++) {
+            FmFileInfo *info = g_ptr_array_index(sel, i);
+            all_files = all_files && !info->is_dir;
+            all_packed = all_packed && !info->is_dir && fm_huffman_is_packed(info->name);
+        }
+        enable(win, "compress", all_files && !busy);
+        enable(win, "extract", all_packed && !busy);
+        enable(win, "compare", all_files && sel->len <= 2);
+    }
     enable(win, "paste", win->clipboard != NULL && !busy);
     enable(win, "new-file", !busy);
     enable(win, "new-folder", !busy);
@@ -783,7 +795,7 @@ static FmFileInfo *single_selected(FmWindow *win)
 
 /* ===== background file operations ================================================ */
 
-typedef enum { OP_COPY, OP_MOVE, OP_DELETE, OP_DELETE_FOREVER, OP_UNDO } OpKind;
+typedef enum { OP_COPY, OP_MOVE, OP_DELETE, OP_DELETE_FOREVER, OP_UNDO, OP_COMPRESS, OP_EXTRACT } OpKind;
 
 typedef struct {
     OpKind kind;
@@ -793,6 +805,7 @@ typedef struct {
     GPtrArray *made;   /* new paths to select afterwards */
     GPtrArray *errors; /* messages */
     char *undone;      /* description of what was undone */
+    FmHuffStats *stats; /* Compress of a single file: shown afterwards */
 } OpJob;
 
 static void op_job_free(OpJob *job)
@@ -803,6 +816,7 @@ static void op_job_free(OpJob *job)
         g_ptr_array_unref(job->made);
     g_ptr_array_unref(job->errors);
     g_free(job->undone);
+    fm_huff_stats_free(job->stats);
     g_free(job);
 }
 
@@ -833,6 +847,27 @@ static void op_thread(GTask *task, gpointer src, gpointer data, GCancellable *c)
             g_error_free(err);
         }
         break;
+    case OP_COMPRESS:
+    case OP_EXTRACT: {
+        gboolean single = job->paths[0] && !job->paths[1];
+        char *what;
+        job->made = g_ptr_array_new_with_free_func(g_free);
+        for (char **p = job->paths; *p; p++) {
+            char *made = job->kind == OP_COMPRESS ? fm_huffman_compress(*p, single ? &job->stats : NULL, NULL, &err)
+                                                  : fm_huffman_extract(*p, NULL, &err);
+            if (made)
+                g_ptr_array_add(job->made, made);
+            if (err) {
+                g_ptr_array_add(job->errors, g_strdup(err->message));
+                g_clear_error(&err);
+            }
+        }
+        /* Undo sends the new files to the Recycle Bin */
+        what = g_strdup_printf("%s %u file(s)", job->kind == OP_COMPRESS ? "Compress" : "Extract", job->made->len);
+        fm_ops_record_created(job->ops, job->made, what);
+        g_free(what);
+        break;
+    }
     }
     g_task_return_boolean(task, TRUE);
 }
@@ -854,6 +889,15 @@ static void op_done(GObject *src, GAsyncResult *res, gpointer data)
     }
     if (job->undone) {
         char *msg = g_strdup_printf("Undone: %s \xE2\x9C\x94", job->undone);
+        toast(win, msg);
+        g_free(msg);
+    }
+    if (job->stats) {
+        fm_huffman_result_show(win->window, job->stats); /* takes it */
+        job->stats = NULL;
+    } else if ((job->kind == OP_COMPRESS || job->kind == OP_EXTRACT) && job->made->len) {
+        char *msg = g_strdup_printf("%s %u file(s) \xE2\x9C\x94", job->kind == OP_COMPRESS ? "Compressed" : "Extracted",
+                                    job->made->len);
         toast(win, msg);
         g_free(msg);
     }
@@ -1259,6 +1303,63 @@ ACTION(tree_view_selected)
     fm_file_info_free(info);
 }
 
+ACTION(compress)
+{
+    WIN;
+    run_op(win, OP_COMPRESS, selected_paths(win), NULL, "\xE2\x8F\xB3 Compressing...");
+}
+
+ACTION(extract)
+{
+    WIN;
+    run_op(win, OP_EXTRACT, selected_paths(win), NULL, "\xE2\x8F\xB3 Extracting...");
+}
+
+typedef struct {
+    FmWindow *win;
+    char *first;
+} PickSecond;
+
+static void second_picked(GObject *src, GAsyncResult *res, gpointer data)
+{
+    PickSecond *p = data;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
+    if (file) {
+        char *path = g_file_get_path(file);
+        if (path)
+            fm_compare_open(p->win, p->first, path);
+        g_free(path);
+        g_object_unref(file);
+    }
+    g_free(p->first);
+    g_free(p);
+}
+
+ACTION(compare)
+{
+    WIN;
+    char **paths = selected_paths(win);
+    if (paths[0] && paths[1]) {
+        fm_compare_open(win, paths[0], paths[1]);
+    } else if (paths[0]) {
+        /* one file selected: ask for the other one */
+        GtkFileDialog *d = gtk_file_dialog_new();
+        GFile *folder = g_file_new_for_path(win->history->current);
+        PickSecond *p = g_new0(PickSecond, 1);
+        char *base = g_path_get_basename(paths[0]), *title = g_strdup_printf("Compare %s with...", base);
+        p->win = win;
+        p->first = g_strdup(paths[0]);
+        gtk_file_dialog_set_title(d, title);
+        gtk_file_dialog_set_initial_folder(d, folder);
+        gtk_file_dialog_open(d, win->window, NULL, second_picked, p);
+        g_object_unref(folder);
+        g_object_unref(d);
+        g_free(base);
+        g_free(title);
+    }
+    g_strfreev(paths);
+}
+
 ACTION(recycle_bin)
 {
     WIN;
@@ -1328,6 +1429,9 @@ static const GActionEntry ACTIONS[] = {
     {"tree-view", act_tree_view, NULL, NULL, NULL, {0}},
     {"tree-view-selected", act_tree_view_selected, NULL, NULL, NULL, {0}},
     {"recycle-bin", act_recycle_bin, NULL, NULL, NULL, {0}},
+    {"compress", act_compress, NULL, NULL, NULL, {0}},
+    {"extract", act_extract, NULL, NULL, NULL, {0}},
+    {"compare", act_compare, NULL, NULL, NULL, {0}},
     {"toggle-hidden", NULL, NULL, "false", act_toggle_hidden, {0}},
     {"focus-address", act_focus_address, NULL, NULL, NULL, {0}},
     {"focus-filter", act_focus_filter, NULL, NULL, NULL, {0}},
@@ -1360,6 +1464,7 @@ static void set_accels(GtkApplication *app)
         {"win.search", {"<Control>f", NULL}},
         {"win.tree-view", {"<Control>t", NULL}},
         {"win.recycle-bin", {"<Control>b", NULL}},
+        {"win.compare", {"<Control>d", NULL}},
         {"win.toggle-hidden", {"<Control>h", NULL}},
         {"win.focus-address", {"<Control>l", NULL}},
         {"win.focus-filter", {"<Control>e", NULL}},
@@ -1434,6 +1539,10 @@ static GMenuModel *build_menubar(void)
     g_menu_append(m, "\xF0\x9F\x94\x8D Search", "win.search");
     g_menu_append(m, "\xF0\x9F\x8C\xB3 Tree View", "win.tree-view");
     g_menu_append(m, "\xE2\x99\xBB Recycle Bin", "win.recycle-bin");
+    s = section(m);
+    g_menu_append(s, "\xF0\x9F\x97\x9C Compress (Huffman)", "win.compress");
+    g_menu_append(s, "\xF0\x9F\x93\xA6 Extract", "win.extract");
+    g_menu_append(s, "\xF0\x9F\x86\x9A Compare Two Text Files", "win.compare");
     g_menu_append_submenu(bar, "\xF0\x9F\xA7\xB0 Tools", G_MENU_MODEL(m));
     g_object_unref(m);
 
@@ -1470,6 +1579,25 @@ static GMenuModel *context_menu(FmWindow *win)
             g_menu_append(s, "\xE2\x9C\x8F Rename", "win.rename");
         g_menu_append(s, "\xF0\x9F\x97\x91 Delete", "win.delete");
         g_menu_append(s, "Delete Permanently", "win.delete-permanently");
+        {
+            gboolean files = TRUE, packed = TRUE;
+            for (guint i = 0; i < sel->len; i++) {
+                FmFileInfo *info = g_ptr_array_index(sel, i);
+                files = files && !info->is_dir;
+                packed = packed && !info->is_dir && fm_huffman_is_packed(info->name);
+            }
+            if (files) {
+                s = section(menu);
+                if (packed)
+                    g_menu_append(s, "\xF0\x9F\x93\xA6 Extract", "win.extract");
+                else
+                    g_menu_append(s, "\xF0\x9F\x97\x9C Compress", "win.compress");
+                if (sel->len == 2)
+                    g_menu_append(s, "\xF0\x9F\x86\x9A Compare These Two", "win.compare");
+                else if (sel->len == 1)
+                    g_menu_append(s, "\xF0\x9F\x86\x9A Compare With...", "win.compare");
+            }
+        }
         s = section(menu);
         if (sel->len == 1 && first->is_dir)
             g_menu_append(s, "\xF0\x9F\x8C\xB3 Tree View of This Folder", "win.tree-view-selected");
@@ -1581,6 +1709,9 @@ static GtkWidget *build_toolbar(FmWindow *win)
     gtk_box_append(GTK_BOX(r2), tool_button("\xF0\x9F\x94\x8D Search", "win.search", "Search this folder and everything inside (Ctrl+F)", "fancy"));
     gtk_box_append(GTK_BOX(r2), tool_button("\xF0\x9F\x8C\xB3 Tree View", "win.tree-view", "Folder tree with sizes, biggest files, space by type (Ctrl+T)", "fancy"));
     gtk_box_append(GTK_BOX(r2), tool_button("\xE2\x99\xBB\xEF\xB8\x8F Recycle Bin", "win.recycle-bin", "Deleted items (Ctrl+B)", "fancy"));
+    gtk_box_append(GTK_BOX(r2), tool_button("\xF0\x9F\x97\x9C\xEF\xB8\x8F Compress", "win.compress", "Make the selected files smaller (.huf, Huffman coding)", NULL));
+    gtk_box_append(GTK_BOX(r2), tool_button("\xF0\x9F\x93\xA6 Extract", "win.extract", "Get the original back from a .huf file", NULL));
+    gtk_box_append(GTK_BOX(r2), tool_button("\xF0\x9F\x86\x9A Compare", "win.compare", "Compare two text files line by line (Ctrl+D)", NULL));
     gtk_box_append(GTK_BOX(r2), tool_button("\xE2\x84\xB9\xEF\xB8\x8F Properties", "win.properties", "Details (Alt+Enter)", NULL));
     gtk_box_append(GTK_BOX(r2), tool_button("\xF0\x9F\x91\xBB Hidden files", "win.toggle-hidden", "Show / hide hidden files (Ctrl+H)", NULL));
     gtk_box_append(GTK_BOX(r2), tool_button("\xE2\x9D\x93 Help", "win.shortcuts", "Keyboard shortcuts (F1)", NULL));
@@ -1649,6 +1780,7 @@ static GtkWidget *build_file_list(FmWindow *win)
     gtk_widget_add_controller(GTK_WIDGET(win->view), GTK_EVENT_CONTROLLER(rc));
 
     win->view_scroller = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_has_frame(GTK_SCROLLED_WINDOW(win->view_scroller), TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(win->view_scroller), GTK_WIDGET(win->view));
     gtk_widget_set_vexpand(win->view_scroller, TRUE);
     gtk_widget_set_hexpand(win->view_scroller, TRUE);
@@ -1795,12 +1927,14 @@ FmWindow *fm_window_new(GtkApplication *app, FmOps *ops, const char *start)
     gtk_list_box_set_activate_on_single_click(win->quick, TRUE);
     g_signal_connect(win->quick, "row-activated", G_CALLBACK(quick_activated), win);
     quick_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_has_frame(GTK_SCROLLED_WINDOW(quick_scroll), TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(quick_scroll), GTK_WIDGET(win->quick));
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(quick_scroll), 200);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(quick_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_box_append(GTK_BOX(left), quick_scroll);
     gtk_box_append(GTK_BOX(left), heading("\xF0\x9F\x8C\xB2 Folders"));
     tree_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_has_frame(GTK_SCROLLED_WINDOW(tree_scroll), TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(tree_scroll), build_folder_tree(win));
     gtk_widget_set_vexpand(tree_scroll, TRUE);
     gtk_box_append(GTK_BOX(left), tree_scroll);

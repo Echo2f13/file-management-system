@@ -16,7 +16,9 @@ restore, search and analyse them. Every risky action can be undone.
 | **Folders** | Create folders and folders inside folders, rename, copy, move and delete whole folders |
 | **Navigation** | Folder tree of all drives, Quick access (Home, Desktop, Documents, Downloads, drives, recent folders), Back / Forward / Up, type any path in the path box |
 | **Listing** | Name, size, type, date modified and date created for every item, sort by any column, folders kept on top, instant filter box |
-| **Search** | Search a folder and all its sub-folders by name (contains / starts with / exact), extension, files or folders only, size range and date range |
+| **Search** | Search a folder and all its sub-folders by name (contains / starts with / exact), extension, files or folders only, size range, date range, and **text inside the files** (shows the line it was found on) |
+| **Compress / Extract** | Make any file smaller with Huffman coding (`report.txt` → `report.txt.huf`) and get the original back. Shows how much was saved and the code of every byte |
+| **Compare** | Compare two text files side by side: removed lines in red, added lines in green, jump from change to change |
 | **Tree view** | The full folder tree with the size of every folder and its % of the parent, the largest files, and space used per file type |
 | **File size** | Size of any file, and the total size and file/folder count of any folder (Properties) |
 | **Recycle Bin** | Deleted items go to the app's own Recycle Bin. Restore them to where they were, delete them permanently, or empty the bin |
@@ -29,6 +31,10 @@ restore, search and analyse them. Every risky action can be undone.
 | ![Search](docs/screenshots/search.png) | ![Tree view](docs/screenshots/tree-view.png) |
 | **Recycle Bin** | **Properties** |
 | ![Recycle Bin](docs/screenshots/recycle-bin.png) | ![Properties](docs/screenshots/properties.png) |
+| **Compress** | **Compare two files** |
+| ![Compress](docs/screenshots/compress.png) | ![Compare](docs/screenshots/compare.png) |
+| **Search text inside files** | |
+| ![Search text](docs/screenshots/search-text.png) | |
 
 ---
 
@@ -68,7 +74,8 @@ Copy that folder to any Windows 10/11 PC and double-click `filemanager.exe`; MSY
 
 ### Run the tests
 ```bash
-make test       # 28 tests: data structures, every file operation, undo, Recycle Bin, search
+make test       # 39 tests: data structures, file operations, undo, Recycle Bin, search,
+                #   suffix array, Two-Way, Huffman and LCS (each checked against a simple version on random input)
 make test-gui   # opens the real window and drives every button, dialog and shortcut
 ```
 The tests only use temporary folders and never touch your own files.
@@ -89,6 +96,9 @@ The tests only use temporary folders and never touch your own files.
 | Undo | **Ctrl+Z** or the **Undo** button |
 | Restore a deleted item | **Recycle Bin** (Ctrl+B) → select → **Restore** |
 | Search | **Search** (Ctrl+F), fill in any filters, press Enter. Double-click a result to jump to it |
+| Find words inside files | **Search** → type them in **Containing** (upper/lower case does not matter) |
+| Compress / extract | Select files → **Compress** (makes `name.huf`). Select a `.huf` file → **Extract** |
+| Compare two text files | Select two files → **Compare** (Ctrl+D). With one file selected, it asks for the other |
 | See what uses space | **Tree View** (Ctrl+T), or right-click a folder → **Tree View of This Folder** |
 | See size / dates / make read-only | Select, **Properties** (Alt+Enter) |
 | Show hidden files | **Hidden files** button or Ctrl+H |
@@ -113,13 +123,33 @@ All of them are written by hand in [`src/ds.c`](src/ds.c); GLib is only used for
 | **LRU cache** (`FmLru`) | Recent folders in Quick access | Keeps the 10 most recent, drops the oldest automatically |
 | **Iterative DFS** with an explicit stack | Scanning, copying and deleting folders | Very deep folder trees cannot overflow the call stack |
 
+## Algorithms (design and analysis)
+
+| Feature | Algorithm | Technique | Cost |
+|---|---|---|---|
+| **Name contains...** search | **Suffix array** built with **SA-IS** (Nong, Zhang & Chan 2009). All names are glued into one text; every name containing the word sits in one block of the sorted suffixes, found with two binary searches | Induced sorting, recursion on a half-size problem | build O(n), search O(m log n + k) |
+| **Text inside files** | **Two-Way string matching** (Crochemore & Perrin 1991) with a **rare-byte skip** (the trick used by ripgrep and glibc): `memchr` jumps to the rarest letter of the word, Two-Way checks the spot | Critical factorization of the pattern | O(n + m) worst case, O(1) extra memory |
+| **Compress / Extract** | **Huffman coding**: join the two rarest groups (taken from a min-heap) until one tree is left; common bytes get short codes | Greedy | O(n + k log k), k ≤ 256 |
+| **Compare two files** | **Longest Common Subsequence** of the lines with **Hirschberg's algorithm**: the LCS table with only two rows, split in the middle and solved half by half | Dynamic programming + divide and conquer | O(n·m) time, O(n + m) memory |
+
+Measured on a normal laptop:
+
+| Test | Simple way | This app |
+|---|---|---|
+| Names containing "report" among 500,000 names | read every name: about 6 ms | suffix array finds the block in about 0.0002 ms (then time proportional to the matches) |
+| A word in a 200 MB text file | simple loop: about 120 ms | about 20 ms (10 GB/s), as fast as the C library's tuned `strstr` |
+| Worst case: "aaa...ab" in 20 MB of "a" | C library `strstr`: 2,174 ms | 1.4 ms |
+
+The code is in [`src/strsearch.c`](src/strsearch.c), [`src/huffman.c`](src/huffman.c) and [`src/textdiff.c`](src/textdiff.c).
+
 ---
 
 ## Diagrams
 
 Flowcharts and system analysis & design diagrams are in **[docs/DIAGRAMS.md](docs/DIAGRAMS.md)**:
-system architecture, use case diagram, DFD level 0 and level 1, structure diagram, three flowcharts (program flow, paste, search),
-two sequence diagrams (delete + undo, search), a state diagram and a data structures map.
+system architecture, use case diagram, DFD level 0 and level 1, structure diagram, five flowcharts (program flow, paste, search,
+Huffman compress/extract, Hirschberg compare), two sequence diagrams (delete + undo, search), a state diagram,
+a data structures map and a picture of how the fast search works.
 
 To see them as pictures, or export them as PDF, open **[docs/diagrams.html](docs/diagrams.html)** in Chrome or Edge.
 It needs internet to draw the diagrams. Then press **Ctrl+P → Save as PDF**.
@@ -139,6 +169,9 @@ file-management-system/
 │   ├── recyclebin.c / .h   delete / restore / purge / empty
 │   ├── scan.c / .h         folder scan, search, sizes, largest files
 │   ├── history.c / .h      back / forward / recent folders
+│   ├── strsearch.c / .h    suffix array (SA-IS) and Two-Way text search
+│   ├── huffman.c / .h      compress / extract (.huf)
+│   ├── textdiff.c / .h     compare two text files (Hirschberg LCS)
 │   ├── util.c / .h         name checks, size and date formatting
 │   ├── window.c / .h       main window, toolbar, menus, file list, folder tree
 │   ├── dialogs.c / .h      editor, properties, search, tree view, recycle bin, help
@@ -150,7 +183,7 @@ file-management-system/
 └── docs/                   diagrams, screenshots
 ```
 
-`ds`, `fsops`, `recyclebin`, `scan`, `history` and `util` use only C and GLib (no GTK), so the logic is tested without opening a window.
+`ds`, `fsops`, `recyclebin`, `scan`, `history`, `util`, `strsearch`, `huffman` and `textdiff` use only C and GLib (no GTK), so the logic is tested without opening a window.
 
 ## Notes
 

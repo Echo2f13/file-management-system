@@ -27,9 +27,15 @@ typedef struct {
     int n_files;
     int n_dirs;
     gboolean truncated; /* stopped at the item limit */
-    /* built on first use */
+    /* built on first use, or ahead of time by fm_scan_prepare_search() */
     FmTrie *name_trie;   /* "starts with" */
     GHashTable *by_name; /* case-folded name -> GPtrArray of nodes, "exact" */
+    /* "contains": every case-folded name glued into one text, "name\x01name\x01...\0",
+     * and the suffix array of that text */
+    guint8 *sa_text;
+    gint32 sa_len;     /* bytes in sa_text, including the final 0 */
+    gint32 *sa;
+    gint32 *sa_starts; /* where each name starts in sa_text (index = position in `all`) */
 } FmScan;
 
 typedef struct {
@@ -42,6 +48,10 @@ typedef struct {
 FmScan *fm_scan(const char *root, gboolean show_hidden, int limit, GCancellable *cancel,
                 void (*report)(int count, gpointer user_data), gpointer user_data);
 void fm_scan_free(FmScan *scan);
+
+/* Builds the search indexes now (trie, name table, suffix array), e.g. in a worker
+ * thread, so the first search is instant. Otherwise they are built on first use. */
+void fm_scan_prepare_search(FmScan *scan);
 
 GPtrArray *fm_scan_search(FmScan *scan, const FmCriteria *c); /* FmDirNode*, not owned */
 GPtrArray *fm_scan_largest(FmScan *scan, guint n);           /* files, biggest first */

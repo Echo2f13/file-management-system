@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "fsops.h"
+#include "strsearch.h"
 #include "util.h"
 
 #define SCAN_ATTRS "standard::name,standard::type,standard::size,standard::is-hidden,time::modified"
@@ -92,6 +93,9 @@ void fm_scan_free(FmScan *scan)
         fm_trie_free(scan->name_trie);
     if (scan->by_name)
         g_hash_table_destroy(scan->by_name);
+    g_free(scan->sa_text);
+    g_free(scan->sa);
+    g_free(scan->sa_starts);
     g_ptr_array_unref(scan->all);
     fm_dir_node_free(scan->root);
     g_free(scan);
@@ -117,6 +121,84 @@ static void build_name_indexes(FmScan *scan)
         g_ptr_array_add(same, n);
         g_free(key);
     }
+}
+
+/* The suffix array index for "contains". \x01 between names means a match can never
+ * run from one name into the next (Windows names cannot contain that character). */
+static void build_suffix_index(FmScan *scan)
+{
+    GString *text;
+    if (scan->sa)
+        return;
+    text = g_string_new(NULL);
+    scan->sa_starts = g_new(gint32, scan->all->len + 1);
+    for (guint i = 0; i < scan->all->len; i++) {
+        FmDirNode *n = g_ptr_array_index(scan->all, i);
+        char *key = g_utf8_casefold(n->name, -1);
+        scan->sa_starts[i] = (gint32)text->len;
+        g_string_append(text, key);
+        g_string_append_c(text, '\x01');
+        g_free(key);
+    }
+    scan->sa_starts[scan->all->len] = (gint32)text->len;
+    scan->sa_len = (gint32)text->len + 1; /* the 0 at the end is part of the text */
+    scan->sa_text = (guint8 *)g_string_free(text, FALSE);
+    scan->sa = fm_suffix_array(scan->sa_text, scan->sa_len);
+}
+
+void fm_scan_prepare_search(FmScan *scan)
+{
+    build_name_indexes(scan);
+    build_suffix_index(scan);
+}
+
+/* Which name a text position belongs to: binary search in sa_starts. */
+static guint name_at(const FmScan *scan, gint32 pos)
+{
+    guint lo = 0, hi = scan->all->len; /* answer in [lo, hi) */
+    while (hi - lo > 1) {
+        guint mid = lo + (hi - lo) / 2;
+        if (scan->sa_starts[mid] <= pos)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static int cmp_uint(gconstpointer a, gconstpointer b)
+{
+    guint x = *(const guint *)a, y = *(const guint *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* Every node whose name contains `needle` (already case-folded), in scan order.
+ * O(m log n) to find the block of matching suffixes, then O(k log k) for the k hits. */
+static GPtrArray *contains_lookup(FmScan *scan, const char *needle)
+{
+    gint32 lo, hi;
+    GPtrArray *out = g_ptr_array_new();
+    GArray *hits;
+    guint8 *seen;
+
+    build_suffix_index(scan);
+    if (scan->all->len == 0 || fm_suffix_range(scan->sa_text, scan->sa, scan->sa_len, needle, &lo, &hi) == 0)
+        return out;
+    hits = g_array_new(FALSE, FALSE, sizeof(guint));
+    seen = g_malloc0(scan->all->len); /* a name can contain the needle more than once */
+    for (gint32 k = lo; k < hi; k++) {
+        guint idx = name_at(scan, scan->sa[k]);
+        if (!seen[idx]) {
+            seen[idx] = 1;
+            g_array_append_val(hits, idx);
+        }
+    }
+    g_array_sort(hits, cmp_uint);
+    for (guint k = 0; k < hits->len; k++)
+        g_ptr_array_add(out, g_ptr_array_index(scan->all, g_array_index(hits, guint, k)));
+    g_array_unref(hits);
+    g_free(seen);
+    return out;
 }
 
 static gboolean has_extension(const FmDirNode *n, char **exts)
@@ -158,7 +240,6 @@ GPtrArray *fm_scan_search(FmScan *scan, const FmCriteria *c)
 {
     GPtrArray *candidates, *found = g_ptr_array_new();
     gboolean owned = FALSE;
-    char *needle = NULL;
 
     /* 1. narrow down by name using the best index for the match mode */
     if (c->name == NULL || *c->name == '\0') {
@@ -175,24 +256,18 @@ GPtrArray *fm_scan_search(FmScan *scan, const FmCriteria *c)
         if (candidates == NULL)
             return found;
     } else {
-        candidates = scan->all; /* "contains" has to look at every name */
-        needle = g_utf8_casefold(c->name, -1);
+        char *needle = g_utf8_casefold(c->name, -1);
+        candidates = contains_lookup(scan, needle); /* suffix array: no need to read every name */
+        owned = TRUE;
+        g_free(needle);
     }
 
     /* 2. apply the other filters */
     for (guint i = 0; i < candidates->len; i++) {
         FmDirNode *n = g_ptr_array_index(candidates, i);
-        if (needle) {
-            char *hay = g_utf8_casefold(n->name, -1);
-            gboolean hit = strstr(hay, needle) != NULL;
-            g_free(hay);
-            if (!hit)
-                continue;
-        }
         if (passes_filters(n, c))
             g_ptr_array_add(found, n);
     }
-    g_free(needle);
     if (owned)
         g_ptr_array_unref(candidates);
     return found;

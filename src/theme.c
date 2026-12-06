@@ -42,14 +42,20 @@ static const char *APP_CSS =
     "  background-color: #ffffff; border: 1px solid #c3cad8; border-radius: 4px;"
     "}"
     "entry:focus-within { border-color: #2f6fd6; }"
-    "textview text { background-color: #ffffff; font-family: Consolas, 'Courier New', monospace; font-size: 10.5pt; }"
+    /* a text view takes its font from the view itself, so set it there too */
+    "textview, textview text { font-family: Consolas, 'Courier New', 'Segoe UI Emoji', monospace; font-size: 10.5pt; }"
+    "textview text { background-color: #ffffff; }"
     /* labels */
     ".heading { font-weight: bold; color: #1d4fa3; padding: 4px 2px 2px 2px; }"
     ".error-text { color: #c62828; }"
     ".muted { color: #6b7385; }"
     ".empty-label { font-size: 12pt; color: #8a93a6; }"
+    ".big-number { font-size: 18pt; font-weight: bold; color: #1d4fa3; }"
     /* lists and tables */
-    "columnview, listview, .side-list { background-color: #ffffff; border: 1px solid #d5dbe7; }"
+    /* the border goes on the scrolled frame, not the list: GTK does not count a list's
+     * own border when it measures the columns */
+    "columnview, listview, .side-list { background-color: #ffffff; }"
+    "scrolledwindow.frame { border: 1px solid #d5dbe7; border-radius: 0; }"
     "columnview > header > button {"
     "  background-color: #eef2f9; border: none; border-right: 1px solid #d5dbe7; border-bottom: 1px solid #d5dbe7;"
     "  border-radius: 0; font-weight: bold; color: #3b4458; padding: 3px 6px;"

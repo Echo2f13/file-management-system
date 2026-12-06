@@ -17,6 +17,9 @@ and press **Ctrl+P → Save as PDF**.
 10. [Sequence diagram: search](#10-sequence-diagram-search)
 11. [State diagram: life of a file](#11-state-diagram-life-of-a-file)
 12. [Data structures map](#12-data-structures-map)
+13. [Flowchart: compress and extract (Huffman coding)](#13-flowchart-compress-and-extract-huffman-coding)
+14. [Flowchart: compare two text files (Hirschberg LCS)](#14-flowchart-compare-two-text-files-hirschberg-lcs)
+15. [How the fast search works (suffix array + Two-Way)](#15-how-the-fast-search-works-suffix-array--two-way)
 
 ---
 
@@ -40,6 +43,9 @@ flowchart TB
         BIN[recyclebin.c<br/>delete, restore, purge]
         DS[ds.c<br/>FmStack, FmRing, FmTrie,<br/>FmDirNode, FmLru, FmHeap]
         UT[util.c<br/>name checks, formatting]
+        STR[strsearch.c<br/>suffix array SA-IS,<br/>Two-Way matching]
+        HUF[huffman.c<br/>compress / extract]
+        DIF[textdiff.c<br/>LCS compare]
     end
     subgraph STORE["Storage layer"]
         FS[(Windows file system<br/>real files and folders)]
@@ -61,6 +67,12 @@ flowchart TB
     OPS --> BIN
     OPS --> DS
     OPS --> UT
+    IDX --> STR
+    DLG --> STR
+    DLG --> DIF
+    TASK --> HUF
+    HUF --> FS
+    DIF --> FS
     NAV --> DS
     IDX --> DS
     OPS --> FS
@@ -94,12 +106,20 @@ flowchart LR
         UC15([Restore from Recycle Bin])
         UC16([Empty Recycle Bin])
         UC17([Filter current folder])
+        UC18([Compress file])
+        UC19([Extract .huf file])
+        UC20([Compare two text files])
+        UC21([Search text inside files])
         UCV([Check name])
         UCC([Confirm action])
     end
 
     User --- UC1 & UC2 & UC3 & UC4 & UC5 & UC6 & UC7 & UC8 & UC9
     User --- UC10 & UC11 & UC12 & UC13 & UC14 & UC15 & UC16 & UC17
+    User --- UC18 & UC19 & UC20 & UC21
+    UC21 -. extends .-> UC12
+    UC18 -. include .-> UC11
+    UC19 -. include .-> UC11
 
     UC3 -. include .-> UCV
     UC4 -. include .-> UCV
@@ -241,6 +261,9 @@ classDiagram
         +GPtrArray* all
         +FmTrie* name_trie
         +GHashTable* by_name
+        +guint8* sa_text
+        +gint32* sa
+        +gint32* sa_starts
         +int n_files
         +int n_dirs
         +gboolean truncated
@@ -319,6 +342,37 @@ classDiagram
         +run in thread
         +cancel with GCancellable
     }
+    class SuffixArray {
+        +fm_suffix_array(text, n) gint32*
+        +fm_suffix_range(text, sa, n, pattern) count
+    }
+    class FmFinder {
+        +guint8* x
+        +gssize ell
+        +gssize period
+        +gssize rare
+        +fm_finder_find(text, n, from) gssize
+        +fm_file_find_text(path) FmTextHit
+    }
+    class Huffman {
+        +fm_huffman_compress(path) char*
+        +fm_huffman_extract(path) char*
+    }
+    class FmHuffStats {
+        +gint64 original_size
+        +gint64 packed_size
+        +double bits_per_byte
+        +GPtrArray* codes
+    }
+    class FmDiff {
+        +char** a
+        +char** b
+        +GArray* lines
+        +gint32 same
+        +gint32 removed
+        +gint32 added
+        +fm_diff_files(a, b) FmDiff*
+    }
 
     FmOps o-- FmRecycleBin
     FmOps *-- FmRing
@@ -338,6 +392,11 @@ classDiagram
     FmWindow ..> GTask
     Dialogs --> FmScan
     Dialogs ..> GTask
+    FmScan ..> SuffixArray : contains search
+    Dialogs ..> FmFinder : text inside files
+    Dialogs ..> FmDiff : compare window
+    FmWindow ..> Huffman : compress / extract
+    Huffman ..> FmHuffStats : creates
 ```
 
 ## 6. Flowchart: overall program flow
@@ -418,12 +477,18 @@ flowchart TD
     F --> G{Stopped or<br/>1,000,000 items?}
     G -- No --> E
     G -- Yes --> G1[Walk the list backwards:<br/>folder sizes bottom-up]
-    G1 --> H{Choose candidate set}
+    G1 --> G2[Build indexes: trie, name table,<br/>suffix array with SA-IS]
+    G2 --> H{Choose candidate set}
     H -- "Starts with" --> H1[Trie prefix lookup]
     H -- "Exact name" --> H2[Hash table lookup]
-    H -- "Contains / no name" --> H3[All items]
-    H1 & H2 & H3 --> I[Filter by type, extension, size, date]
-    I --> J[Show in table with count]
+    H -- "Contains" --> H4[Suffix array:<br/>2 binary searches]
+    H -- "No name" --> H3[All items]
+    H1 & H2 & H3 & H4 --> I[Filter by type, extension, size, date]
+    I --> K{Containing text given?}
+    K -- No --> J[Show in table with count and time]
+    K -- Yes --> L[GTask thread: for each file,<br/>map it and run Two-Way + rare-byte skip]
+    L --> M[Keep files that contain it,<br/>with line number and preview]
+    M --> J
     J --> Z
 ```
 
@@ -490,8 +555,17 @@ sequenceDiagram
         T-->>SD: finished(FmScan)
     end
     SD->>SC: fm_scan_search(criteria)
+    SC->>SC: suffix array range (contains),<br/>trie (starts with) or hash (exact)
     SC-->>SD: matching FmDirNodes
-    SD->>User: results table and count
+    opt "Containing" text given
+        SD->>T: look inside each matching file
+        loop each file
+            T->>FS: map the file
+            T->>T: Two-Way search (rare-byte skip)
+        end
+        T-->>SD: files with line number + preview
+    end
+    SD->>User: results table, count and time
     User->>SD: double-click a result
     SD->>MW: fm_window_show_path(path)
     MW->>MW: open the parent folder, select the item
@@ -533,6 +607,12 @@ flowchart LR
     subgraph Bin["recyclebin.c"]
         H3[GHashTable: id → FmBinEntry]
     end
+    subgraph Algo["strsearch.c / huffman.c / textdiff.c"]
+        SA[Suffix array of all names<br/>built with SA-IS]
+        TW[Two-Way pattern<br/>critical factorization]
+        HT[Huffman tree + min-heap]
+        DP[LCS table: two rows only<br/>Hirschberg]
+    end
 ```
 
 | Data structure | Where | Why it fits | Cost |
@@ -545,3 +625,80 @@ flowchart LR
 | Min-heap (`FmHeap`) | Largest files report | Top-k without sorting everything | O(n log k) |
 | LRU cache (`FmLru`, queue + hash table) | Recent folders in Quick access | Keeps the 10 most recent, drops the oldest automatically | O(1) lookup, O(k) reorder |
 | Iterative DFS with an explicit stack | Folder scanning, copy, delete | Very deep folders cannot overflow the C call stack | O(n) |
+| Suffix array (SA-IS) | "Name contains" search | Every substring of every name is the start of some suffix, so all matches sit together in the sorted array: find the block with binary search | build O(n), search O(m log n + k) |
+| Two-Way string matching + rare-byte skip | Text inside files | Linear even on the worst inputs, O(1) extra memory; memchr jumps to the rarest letter so most bytes are never compared | O(n + m) |
+| Min-heap + binary tree (Huffman) | Compress / Extract | Greedy: joining the two rarest groups first gives the shortest possible average code | O(n + k log k) |
+| Dynamic programming, two rows (Hirschberg) | Compare two text files | Longest common subsequence of the lines without the full n × m table | O(n·m) time, O(n + m) memory |
+| Hash table (line → number) | Compare two text files | Compares two lines in O(1) instead of character by character | O(1) average |
+
+## 13. Flowchart: compress and extract (Huffman coding)
+
+```mermaid
+flowchart TD
+    A([Compress pressed]) --> B[Pass 1: read the file,<br/>count each byte value 0..255]
+    B --> C[Put every byte value that appears<br/>into a min-heap, ordered by count]
+    C --> D{More than one<br/>group in the heap?}
+    D -- Yes --> E[Take the two rarest groups,<br/>join them under a new tree node<br/>count = sum, push it back]
+    E --> D
+    D -- No --> F[Code of a byte = path from the root:<br/>left = 0, right = 1]
+    F --> G[Write header: magic, size, name,<br/>byte counts]
+    G --> H[Pass 2: write every byte as its code,<br/>bit by bit]
+    H --> I[Show sizes, % saved, code table;<br/>Undo can remove the .huf]
+    I --> Z([Done])
+
+    X([Extract pressed]) --> X1{Header says<br/>FMHUF01?}
+    X1 -- No --> X2[Error: not made with Compress] --> Z
+    X1 -- Yes --> X3[Read the counts, build the<br/>same tree the same way]
+    X3 --> X4[Read bits: 0 = left, 1 = right;<br/>at a leaf write that byte, go back to the root]
+    X4 --> X5{Got the original size?}
+    X5 -- No, file ended --> X6[Error: damaged, delete the half file] --> Z
+    X5 -- Yes --> Z
+```
+
+## 14. Flowchart: compare two text files (Hirschberg LCS)
+
+```mermaid
+flowchart TD
+    A([Compare pressed]) --> B[Read both files as text,<br/>split into lines]
+    B --> C[Hash table: give equal lines<br/>equal numbers]
+    C --> D[Match the common first and last lines<br/>straight away]
+    D --> E["hirschberg(A, B)"]
+    E --> F{A has 0 or 1 lines?}
+    F -- Yes --> G[Trivial: match the line if B has it]
+    F -- No --> H[Cut A in the middle]
+    H --> I[Forward DP over the top half:<br/>LCS lengths, two rows only]
+    I --> J[Backward DP over the bottom half]
+    J --> K[k = where the two rows add up the most:<br/>the best path crosses the middle there]
+    K --> L["hirschberg(top half, B[..k])<br/>hirschberg(bottom half, B[k..])"]
+    L --> E
+    G --> M[Matched pairs = the LCS = lines that stayed]
+    M --> N[Between two matches: lines only in A are removed,<br/>lines only in B are added]
+    N --> O[Show side by side: red removed, green added,<br/>grey filler keeps rows aligned]
+    O --> Z([Done])
+```
+
+## 15. How the fast search works (suffix array + Two-Way)
+
+```mermaid
+flowchart LR
+    subgraph Names["Name contains 'port' (suffix array)"]
+        N1["All names glued:<br/>report.txt|import.c|photo.jpg|..."] --> N2["Suffix array: every suffix,<br/>sorted (SA-IS, O(n))"]
+        N2 --> N3["Binary search: first suffix ≥ 'port'<br/>and first suffix after the 'port...' block"]
+        N3 --> N4["Every suffix in the block starts with 'port'<br/>→ map each back to its name"]
+    end
+    subgraph Text["Text inside files (Two-Way)"]
+        T1["Pattern cut at its critical factorization<br/>x = u · v"] --> T2["memchr jumps to the next<br/>rarest byte of the pattern"]
+        T2 --> T3["Compare v left to right,<br/>then u right to left"]
+        T3 -- mismatch --> T4["Safe shift (never misses a match),<br/>memory for periodic patterns"]
+        T4 --> T2
+        T3 -- all equal --> T5[Match: line number + preview]
+    end
+```
+
+Measured on a normal laptop (500,000 file names; a 200 MB text file):
+
+| Task | Old way | Now |
+|---|---|---|
+| Find the names containing "report" | read all 500,000 names: about 6 ms | suffix array: about 0.0002 ms to find the block, then time proportional to the number of matches |
+| Text in a 200 MB file | simple loop: about 120 ms | Two-Way + rare-byte skip: about 20 ms (10 GB/s), the same speed as the C library's tuned `strstr` |
+| Worst case: "aaa...ab" in 20 MB of "a" | C library `strstr`: 2,174 ms | Two-Way: 1.4 ms |
