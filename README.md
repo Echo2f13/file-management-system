@@ -90,6 +90,18 @@ The app needs the **GCC** C compiler and **GTK 4.20 or newer**. On Windows both 
 If `winget` is not available (older Windows 10), install MSYS2 by hand from **[msys2.org](https://www.msys2.org)**
 to the default folder `C:\msys64`, then run `setup.bat` again.
 
+### If the app does not open
+- **Unzip first, to a normal folder** such as `C:\file-management-system`. Do not run it from inside the zip, or from the
+  folder of a chat app (WhatsApp, Telegram...) that the zip was received in.
+- **"The publisher could not be verified" / "Windows protected your PC"**: Windows shows this for every program that was
+  downloaded and has no paid signature. Click **Run** (or **More info → Run anyway**). To stop the question: before unzipping,
+  right-click the zip → **Properties** → tick **Unblock** → OK.
+- **Graphics card problems** are handled by the app itself: if it crashes before its window appears, it restarts on its
+  own with software drawing (works on every PC) and keeps using it on that PC.
+- **Everything the app has trouble with is written to** `%LOCALAPPDATA%\FileManagerC\app.log`
+  (paste that into the Explorer address bar to open it). Each start adds a line, the window adds a line when it
+  appears, and any error or crash is written there. Send this file if something still goes wrong.
+
 ### Manual way
 Install MSYS2 from [msys2.org](https://www.msys2.org), open **"MSYS2 UCRT64"** from the Start menu and run:
 ```bash
