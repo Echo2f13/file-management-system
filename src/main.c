@@ -25,19 +25,18 @@ typedef struct {
     char *start; /* folder from the command line, or NULL */
 } App;
 
-/* ----- log file and safe start ----------------------------------------------
+/* ----- log file and start-up watchdog -----------------------------------------
  * The app has no console window, so on another PC a problem would be invisible.
  * Warnings and errors are also written to   %LOCALAPPDATA%\FileManagerC\app.log
- *
- * If the app crashes or fails before its window has appeared, the cause is almost
- * always the graphics driver. The app then starts itself again with GTK's software
- * drawing (GSK_RENDERER=cairo, which works on every PC) and leaves a note called
- * "software-drawing" next to the log, so later starts use it straight away.
- * Only if that fails too does it show a message box. */
+ * A crash, a fatal error, or a window that has not appeared after STARTUP_LIMIT
+ * seconds also shows a message box that points to that file. */
 
-static char *log_path;         /* UTF-8 */
-static gunichar2 *log_path_w;  /* the same in UTF-16, for the crash handler (it must not allocate) */
-static gunichar2 *safe_path_w; /* the "software-drawing" note */
+#ifndef STARTUP_LIMIT
+#define STARTUP_LIMIT 20 /* seconds */
+#endif
+
+static char *log_path;        /* UTF-8 */
+static gunichar2 *log_path_w; /* the same in UTF-16, for the crash handler (it must not allocate) */
 static volatile gboolean window_shown;
 
 static void log_line(const char *text)
@@ -67,69 +66,40 @@ static void show_problem(const char *text)
 }
 
 #ifdef G_OS_WIN32
-static void log_line_raw(const char *text) /* no allocation, safe inside the crash handler */
-{
-    FILE *f;
-    if (log_path_w && (f = _wfopen((const wchar_t *)log_path_w, L"a")) != NULL) {
-        fprintf(f, "%s\n", text);
-        fclose(f);
-    }
-}
-
-/* Starts a new copy of the app with software drawing, if the window never appeared
- * and software drawing was not already in use. TRUE = the new copy is running. */
-static gboolean restart_with_software_drawing(void)
-{
-    static wchar_t exe[MAX_PATH], cmd[4096], current[16];
-    STARTUPINFOW si = {0};
-    PROCESS_INFORMATION pi;
-    FILE *f;
-
-    if (window_shown)
-        return FALSE;
-    if (GetEnvironmentVariableW(L"GSK_RENDERER", current, 16) && wcscmp(current, L"cairo") == 0)
-        return FALSE;
-    if (GetModuleFileNameW(NULL, exe, MAX_PATH) == 0)
-        return FALSE;
-    wcsncpy(cmd, GetCommandLineW(), 4095);
-    SetEnvironmentVariableW(L"GSK_RENDERER", L"cairo"); /* the new copy inherits it */
-    if (safe_path_w && (f = _wfopen((const wchar_t *)safe_path_w, L"w")) != NULL) {
-        fputs("The graphics driver failed when the app started, so it uses software drawing.\n"
-              "Delete this file to try the graphics card again.\n", f);
-        fclose(f);
-    }
-    si.cb = sizeof si;
-    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
-        return FALSE;
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    log_line_raw("Restarted the app with software drawing (GSK_RENDERER=cairo).");
-    return TRUE;
-}
-
 static LONG WINAPI on_crash(EXCEPTION_POINTERS *e)
 {
     /* Only fixed buffers here: memory may be in a bad state after a crash. */
     static wchar_t msg[512];
     static char line[160];
     unsigned long code = (unsigned long)e->ExceptionRecord->ExceptionCode;
+    FILE *f;
 
     _snprintf(line, sizeof line, "CRASH: exception 0x%08lx at address %p", code,
               e->ExceptionRecord->ExceptionAddress);
-    log_line_raw(line);
-    if (restart_with_software_drawing())
-        return EXCEPTION_EXECUTE_HANDLER; /* this copy ends quietly, the new one takes over */
+    if (log_path_w && (f = _wfopen((const wchar_t *)log_path_w, L"a")) != NULL) {
+        fprintf(f, "%s\n", line);
+        fclose(f);
+    }
     _snwprintf(msg, 511, L"Sorry, the app crashed (error 0x%08lx).\n\nDetails are saved in:\n%ls", code,
                log_path_w ? (const wchar_t *)log_path_w : L"(no log file)");
     MessageBoxW(NULL, msg, L"File Manager Pro", MB_OK | MB_ICONERROR);
     return EXCEPTION_EXECUTE_HANDLER;
 }
-#else
-static gboolean restart_with_software_drawing(void)
-{
-    return FALSE;
-}
 #endif
+
+/* Runs on its own thread: if the window is not on screen after STARTUP_LIMIT seconds,
+ * something is stuck (it would otherwise just hang with nothing on screen). */
+static gpointer startup_watchdog(gpointer data)
+{
+    for (int i = 0; i < STARTUP_LIMIT * 10 && !window_shown; i++)
+        g_usleep(100000);
+    if (!window_shown) {
+        log_line("The window did not appear after " G_STRINGIFY(STARTUP_LIMIT) " seconds; stopping.");
+        show_problem("File Manager Pro got stuck while starting and will close.");
+        _exit(1);
+    }
+    return NULL;
+}
 
 static GLogWriterOutput log_writer(GLogLevelFlags level, const GLogField *fields, gsize n, gpointer data)
 {
@@ -138,11 +108,8 @@ static GLogWriterOutput log_writer(GLogLevelFlags level, const GLogField *fields
         /* GLib looks for D-Bus on every start; Windows has none and nothing needs it */
         if (strstr(text, "dbus binary not found") == NULL)
             log_line(text);
-        if (level & G_LOG_LEVEL_ERROR) { /* GLib stops the program right after this */
-            if (restart_with_software_drawing())
-                _exit(1);
+        if (level & G_LOG_LEVEL_ERROR) /* GLib stops the program right after this */
             show_problem(text);
-        }
         g_free(text);
     }
     return g_log_writer_default(level, fields, n, data);
@@ -151,7 +118,6 @@ static GLogWriterOutput log_writer(GLogLevelFlags level, const GLogField *fields
 static void setup_log(void)
 {
     char *dir = g_build_filename(g_get_user_data_dir(), "FileManagerC", NULL);
-    char *safe = g_build_filename(dir, "software-drawing", NULL);
     char *cwd = g_get_current_dir();
     GStatBuf st;
     char *start;
@@ -159,25 +125,20 @@ static void setup_log(void)
     g_mkdir_with_parents(dir, 0700);
     log_path = g_build_filename(dir, "app.log", NULL);
     log_path_w = g_utf8_to_utf16(log_path, -1, NULL, NULL, NULL);
-    safe_path_w = g_utf8_to_utf16(safe, -1, NULL, NULL, NULL);
     if (g_stat(log_path, &st) == 0 && st.st_size > 512 * 1024) /* keep it small */
         g_remove(log_path);
-
-    /* This PC needed software drawing before: use it from the start. */
-    if (g_file_test(safe, G_FILE_TEST_EXISTS))
-        g_setenv("GSK_RENDERER", "cairo", FALSE);
 
     g_log_set_writer_func(log_writer, NULL, NULL);
 #ifdef G_OS_WIN32
     SetUnhandledExceptionFilter(on_crash);
 #endif
-    start = g_strdup_printf("Starting. GTK %u.%u.%u, GSK_RENDERER=%s, folder %s", gtk_get_major_version(),
-                            gtk_get_minor_version(), gtk_get_micro_version(),
-                            g_getenv("GSK_RENDERER") ? g_getenv("GSK_RENDERER") : "(default)", cwd);
+    start = g_strdup_printf("Starting. GTK %u.%u.%u, GSK_RENDERER=%s, GDK_DISABLE=%s, folder %s",
+                            gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
+                            g_getenv("GSK_RENDERER"), g_getenv("GDK_DISABLE"), cwd);
     log_line(start);
+    g_thread_unref(g_thread_new("startup-watchdog", startup_watchdog, NULL));
     g_free(start);
     g_free(cwd);
-    g_free(safe);
     g_free(dir);
 }
 
@@ -202,10 +163,6 @@ static void activate(GtkApplication *gapp, gpointer data)
         gtk_window_present(gtk_application_get_active_window(gapp));
         return;
     }
-#ifdef FM_TEST_CRASH
-    if (g_strcmp0(g_getenv("GSK_RENDERER"), "cairo") != 0)
-        *(volatile int *)NULL = 0; /* pretend the graphics driver crashed */
-#endif
     fm_theme_apply();
     app->bin = fm_bin_open(NULL, &err);
     if (app->bin == NULL) {
@@ -242,6 +199,13 @@ int main(int argc, char **argv)
     /* Draw text through fontconfig instead of the Windows font backend: the Windows one
      * cannot find a font for the emoji icons ("All font fallbacks failed"). */
     g_setenv("PANGOCAIRO_BACKEND", "fc", FALSE);
+    /* Draw the window with Cairo (on the processor) instead of the graphics card.
+     * At start GTK otherwise sets up Vulkan or OpenGL, and on some PCs (laptops with two
+     * graphics chips, old or remote-desktop drivers) the driver hangs right there and the
+     * window never appears. A file manager does not need the graphics card, and Cairo
+     * looks the same. Set GSK_RENDERER / GDK_DISABLE yourself to override this. */
+    g_setenv("GSK_RENDERER", "cairo", FALSE);
+    g_setenv("GDK_DISABLE", "vulkan", FALSE);
     setup_log();
     gapp = gtk_application_new("com.example.FileManagerPro", G_APPLICATION_HANDLES_COMMAND_LINE);
     g_signal_connect(gapp, "activate", G_CALLBACK(activate), &app);
@@ -253,7 +217,7 @@ int main(int argc, char **argv)
         log_line(end);
         g_free(end);
     }
-    if (!window_shown && status != 0 && !restart_with_software_drawing())
+    if (!window_shown && status != 0)
         show_problem("File Manager Pro could not start.");
     if (app.ops)
         fm_ops_free(app.ops);

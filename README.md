@@ -96,11 +96,12 @@ to the default folder `C:\msys64`, then run `setup.bat` again.
 - **"The publisher could not be verified" / "Windows protected your PC"**: Windows shows this for every program that was
   downloaded and has no paid signature. Click **Run** (or **More info → Run anyway**). To stop the question: before unzipping,
   right-click the zip → **Properties** → tick **Unblock** → OK.
-- **Graphics card problems** are handled by the app itself: if it crashes before its window appears, it restarts on its
-  own with software drawing (works on every PC) and keeps using it on that PC.
+- **Graphics card problems cannot stop it from opening**: the app draws its window with Cairo, on the processor, and
+  never starts Vulkan or OpenGL. (On some laptops with two graphics chips the Vulkan driver hangs, and the window would
+  never appear.) If the window has not appeared after 20 seconds anyway, the app says so instead of hanging silently.
 - **Everything the app has trouble with is written to** `%LOCALAPPDATA%\FileManagerC\app.log`
   (paste that into the Explorer address bar to open it). Each start adds a line, the window adds a line when it
-  appears, and any error or crash is written there. Send this file if something still goes wrong.
+  appears, and any error, crash or stuck start is written there. Send this file if something still goes wrong.
 
 ### Manual way
 Install MSYS2 from [msys2.org](https://www.msys2.org), open **"MSYS2 UCRT64"** from the Start menu and run:
