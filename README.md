@@ -40,21 +40,25 @@ restore, search and analyse them. Every risky action can be undone.
 
 ## Setup
 
-The app is built with **MSYS2**, the usual way to get the GCC compiler and GTK 4 on Windows.
+The app needs the **GCC** C compiler and **GTK 4.20 or newer**. On Windows both come from **MSYS2**.
 
-### 1. Install MSYS2 (once)
-Download the installer from **[msys2.org](https://www.msys2.org)** and install it to the default folder, `C:\msys64`.
-The next step installs everything else.
+### Easy way (double-click)
+1. Double-click **`setup.bat`**. It:
+   - looks for MSYS2 in `C:\msys64`, and installs it with `winget` if it is not there,
+   - checks that GCC, make, pkg-config and GTK 4.20+ are installed, and installs or updates anything missing or too old,
+   - prints the GCC and GTK versions it found, then builds the app.
 
-### 2a. Easy way (double-click)
-1. Double-click **`setup.bat`**. It installs GCC, make and GTK 4 inside MSYS2 (needs internet, a few minutes the first time),
-   then builds the app.
-2. Double-click **`run.bat`** to start it.
+   It needs internet the first time and takes a few minutes. When everything is already installed it skips straight to building.
+2. Double-click **`run.bat`** to start the app.
 
-### 2b. Manual way
-Open **"MSYS2 UCRT64"** from the Start menu and run:
+If `winget` is not available (older Windows 10), install MSYS2 by hand from **[msys2.org](https://www.msys2.org)**
+to the default folder `C:\msys64`, then run `setup.bat` again.
+
+### Manual way
+Install MSYS2 from [msys2.org](https://www.msys2.org), open **"MSYS2 UCRT64"** from the Start menu and run:
 ```bash
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf make
+gcc --version; pkg-config --modversion gtk4   # GTK must be 4.20 or newer
 cd /c/path/to/file-management-system
 make            # builds build/filemanager.exe
 make run        # starts it
