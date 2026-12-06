@@ -1,0 +1,4 @@
+# Shell scripts and the Makefile must keep Unix line endings, batch files Windows ones.
+*.sh     text eol=lf
+Makefile text eol=lf
+*.bat    text eol=crlf
